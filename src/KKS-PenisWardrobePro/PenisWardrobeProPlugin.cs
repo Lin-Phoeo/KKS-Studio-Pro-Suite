@@ -88,7 +88,7 @@ namespace PenisWardrobePro
         public string Key => $"{Group}/{Category}/{No}";
     }
 
-    [BepInPlugin("org.claude.kks.peniswardrobe.pro", "外挂阳具衣橱 · Penis Wardrobe Pro", "1.5.0")]
+    [BepInPlugin("org.claude.kks.peniswardrobe.pro", "外挂阳具衣橱 · Penis Wardrobe Pro", "1.5.1")]
     [BepInProcess("CharaStudio")]
     [BepInDependency("marco.kkapi", BepInDependency.DependencyFlags.SoftDependency)]
     public class PenisWardrobeProPlugin : BaseUnityPlugin
@@ -140,8 +140,6 @@ namespace PenisWardrobePro
         private int _pageIdx = 0;
         private const int PageSize = 12;
         private bool _showFullSearch = false;
-        private bool _showOptions, _showDynamics, _showMaterials;
-        private int _searchPage, _attachedPage;
 
         // Material presets & Personal presets
         private bool _matForceRemap = false;
@@ -237,8 +235,6 @@ namespace PenisWardrobePro
                     if (_charas[i]?.charInfo == target) { _selCharaIdx = i; _activeItem = null; RefreshSceneState(); break; }
                 }
             }
-            _tab = 0;
-            _scroll = Vector2.zero;
             _showPanel = true;
         }
 
@@ -252,13 +248,13 @@ namespace PenisWardrobePro
                     if (mi != null)
                     {
                         mi.Invoke(info.Instance, new object[] { item });
-                    _showPanel = false;
+                        Toast(item != null ? $"已送入 BP Pro 绑定曲线：{item.treeNodeObject?.textName ?? item.objectItem?.name}" : "已打开 BP Pro 面板");
                         return;
                     }
                 }
             }
-            catch (Exception ex) { Logger.LogWarning(ex.GetBaseException().Message); }
-            Toast("BP 未连接。仍可在「手动微调」调整位置和角度。");
+            catch { }
+            Toast("未检测到 BP Pro v6.8+，请按 Ctrl+Alt+P 手动打开 BetterPenetration Pro");
         }
 
         internal void OnSceneChanged(bool loaded)
@@ -458,20 +454,20 @@ namespace PenisWardrobePro
 
         private void RefreshSceneState()
         {
-            var selected = _selCharaIdx < _charas.Count ? _charas[_selCharaIdx] : null;
             _charas.Clear();
-            _equippedOnChara.Clear();
             if (Studio.Studio.Instance == null) return;
             foreach (var kv in Studio.Studio.Instance.dicObjectCtrl)
                 if (kv.Value is OCIChar ch && ch.charInfo != null) _charas.Add(ch);
-            _selCharaIdx = Mathf.Max(0, _charas.IndexOf(selected));
+            if (_selCharaIdx >= _charas.Count) _selCharaIdx = 0;
+
+            _equippedOnChara.Clear();
             var cur = (_charas.Count > 0 && _selCharaIdx < _charas.Count) ? _charas[_selCharaIdx] : null;
             if (cur?.treeNodeObject != null)
             {
                 CollectAttachedItems(cur.treeNodeObject, _equippedOnChara, _showAllAttached);
             }
 
-            if (_activeItem != null && !_equippedOnChara.Contains(_activeItem))
+            if (_activeItem != null && (_activeItem.objectItem == null || _activeItem.treeNodeObject == null))
                 _activeItem = null;
             if (_activeItem == null && _equippedOnChara.Count > 0)
                 _activeItem = _equippedOnChara[0];
@@ -485,10 +481,10 @@ namespace PenisWardrobePro
             {
                 var c = node.child[i];
                 if (c == null) continue;
-                if (dicInfo.TryGetValue(c, out var oci) && oci is OCIChar) continue;
-                if (oci is OCIItem it && it.objectItem != null)
+                if (dicInfo.TryGetValue(c, out var oci))
                 {
-                    if (includeAll || IsLikelyPenisItem(it))
+                    if (oci is OCIChar) continue;
+                    if (oci is OCIItem it && it.objectItem != null && (includeAll || IsLikelyPenisItem(it)))
                         dst.Add(it);
                 }
                 CollectAttachedItems(c, dst, includeAll);
@@ -565,6 +561,15 @@ namespace PenisWardrobePro
             return "该道具不支持颜色槽同步";
         }
 
+        private static bool IsDanAttachNode(TreeNodeObject attachNode, OCIChar ch)
+        {
+            if (attachNode == null || ch?.dicAccessoryPoint == null || Studio.Info.Instance?.dicAccessoryPointInfo == null) return false;
+            if (ch.dicAccessoryPoint.TryGetValue(attachNode, out int ptId)
+                && Studio.Info.Instance.dicAccessoryPointInfo.TryGetValue(ptId, out var info) && info != null)
+                return string.Equals(info.key, "a_n_dan", StringComparison.OrdinalIgnoreCase);
+            return false;
+        }
+
         private OCIItem EquipOrReplace(OCIChar ch, int group, int cat, int no, string displayName, WardrobePreset presetOverride = null)
         {
             if (ch == null || Studio.Studio.Instance == null) { Toast("请先在场景中添加角色"); return null; }
@@ -580,10 +585,9 @@ namespace PenisWardrobePro
             Vector3 prevPos = Vector3.zero, prevRot = Vector3.zero;
             float prevG = 1f, prevL = 1f, prevB = 1f;
 
-            OCIItem toReplace = ReplaceMode.Value && _activeItem != null && _equippedOnChara.Contains(_activeItem) && IsLikelyPenisItem(_activeItem)
-                ? _activeItem : null;
-            if (toReplace != null)
+            if (ReplaceMode.Value && _equippedOnChara.Count > 0)
             {
+                var toReplace = (_activeItem != null && _equippedOnChara.Contains(_activeItem)) ? _activeItem : _equippedOnChara[0];
                 if (InheritTransformOnReplace.Value && toReplace != null && toReplace.guideObject != null)
                 {
                     hasPrev = true;
@@ -592,6 +596,9 @@ namespace PenisWardrobePro
                     GetScales(toReplace, out prevG, out prevL, out prevB);
                 }
                 // Replace mode: truly delete all currently equipped penis props on this character!
+                var snapshot = new List<OCIItem>(_equippedOnChara);
+                foreach (var old in snapshot)
+                    DeleteItemReally(old);
             }
 
             OCIItem spawned = null;
@@ -602,7 +609,6 @@ namespace PenisWardrobePro
             try
             {
                 Studio.Studio.Instance.treeNodeCtrl.SetParent(spawned.treeNodeObject, attachNode);
-                if (spawned.parentInfo != ch) throw new InvalidOperationException("挂点未连接到所选角色");
                 if (presetOverride != null)
                 {
                     spawned.guideObject.changeAmount.pos = new Vector3(presetOverride.PosX, presetOverride.PosY, presetOverride.PosZ);
@@ -614,46 +620,34 @@ namespace PenisWardrobePro
                 }
                 else
                 {
+                    // KKS a_n_dan mount has localRotation.x = -90 deg (pointing straight UP into belly).
+                    // Default fresh equips to RotX = +90 deg so +Z penis props point cleanly FORWARD out of the groin!
                     spawned.guideObject.changeAmount.pos = hasPrev ? prevPos : Vector3.zero;
-                    spawned.guideObject.changeAmount.rot = hasPrev ? prevRot : Vector3.zero;
+                    spawned.guideObject.changeAmount.rot = hasPrev ? prevRot : (IsDanAttachNode(attachNode, ch) ? new Vector3(90f, 0f, 0f) : Vector3.zero);
                     if (hasPrev) SetScales(spawned, prevG, prevL, prevB);
                     if (AutoMatchSkinColor.Value) ApplyCharaSkinTone(spawned, ch);
                     ApplyDbPolicy(spawned, DefaultDbMode.Value);
                 }
                 Studio.Studio.Instance.treeNodeCtrl.SelectSingle(spawned.treeNodeObject);
             }
-            catch (Exception ex)
-            {
-                DeleteItemReally(spawned);
-                Toast("穿戴失败，已保留原道具。" + ex.GetBaseException().Message);
-                return null;
-            }
-            if (toReplace != null && !DeleteItemReally(toReplace))
-            {
-                DeleteItemReally(spawned);
-                Toast("原道具移除失败，请在工作区检查挂件");
-                return null;
-            }
+            catch (Exception ex) { Logger.LogWarning("Equip setup warning: " + ex.Message); }
 
             _activeItem = spawned;
             RefreshSceneState();
-            string modeTxt = toReplace != null ? "已替换" : "已穿戴";
+            string modeTxt = ReplaceMode.Value ? "已替换装备" : "已叠装新增";
             Toast($"{modeTxt}：{displayName} → {ch.charInfo.fileParam?.fullname ?? ch.treeNodeObject.textName} ({attachNode.textName})");
             return spawned;
         }
 
-        private bool DeleteItemReally(OCIItem item)
+        private void DeleteItemReally(OCIItem item)
         {
-            if (item?.treeNodeObject == null || Studio.Studio.Instance == null) return false;
+            if (item == null || item.treeNodeObject == null || Studio.Studio.Instance == null) return;
             try
             {
-                var node = item.treeNodeObject;
-                Studio.Studio.Instance.treeNodeCtrl.DeleteNode(node);
-                if (node != null && Studio.Studio.Instance.dicInfo.ContainsKey(node)) return false;
                 if (_activeItem == item) _activeItem = null;
-                return true;
+                Studio.Studio.Instance.treeNodeCtrl.DeleteNode(item.treeNodeObject);
             }
-            catch (Exception ex) { Logger.LogWarning("DeleteNode: " + ex.Message); return false; }
+            catch (Exception ex) { Logger.LogWarning("DeleteNode warning: " + ex.Message); }
         }
 
         // ==================== 3-AXIS INDEPENDENT SIZING (WITH KKPE PERSISTENCE) ====================
@@ -724,13 +718,17 @@ namespace PenisWardrobePro
         // ==================== ANTI-LOACH DYNAMICBONE TAMING ====================
         private static bool ControlledByBp(DynamicBone db)
         {
-            if (!BepInEx.Bootstrap.Chainloader.PluginInfos.TryGetValue("org.claude.kks.bp.pro", out var plugin) || plugin.Instance == null) return false;
+            if (db == null) return false;
             try
             {
-                var owns = plugin.Instance.GetType().GetMethod("OwnsDynamicBone");
-                return owns?.Invoke(plugin.Instance, new object[] { db }) is bool locked && locked;
+                if (BepInEx.Bootstrap.Chainloader.PluginInfos.TryGetValue("org.claude.kks.bp.pro", out var info) && info?.Instance != null)
+                {
+                    var mi = AccessTools.Method(info.Instance.GetType(), "OwnsDynamicBone");
+                    if (mi != null && mi.Invoke(info.Instance, new object[] { db }) is bool owned) return owned;
+                }
             }
-            catch (Exception ex) { Debug.LogWarning("[Wardrobe] " + ex.GetBaseException().Message); return false; }
+            catch { }
+            return false;
         }
 
         private string ApplyDbPolicy(OCIItem item, int mode)
@@ -738,12 +736,10 @@ namespace PenisWardrobePro
             if (item?.objectItem == null) return "未选中阳具道具";
             var dbs = item.objectItem.GetComponentsInChildren<DynamicBone>(true);
             if (dbs == null || dbs.Length == 0) return "该道具不含 DynamicBone（刚体模型，无需防泥鳅）";
-            if (mode == 3) return "已保留当前物理设置";
-            int touched = 0, protectedBalls = 0, locked = 0;
+            int touched = 0, protectedBalls = 0;
             foreach (var db in dbs)
             {
-                if (db == null) continue;
-                if (ControlledByBp(db)) { locked++; continue; }
+                if (db == null || ControlledByBp(db)) continue;
                 string rName = db.m_Root != null ? db.m_Root.name : db.gameObject.name;
                 if (ProtectScrotum.Value && IsScrotumName(rName)) { protectedBalls++; continue; }
 
@@ -765,9 +761,10 @@ namespace PenisWardrobePro
                     try { MiDbUpdateParams?.Invoke(db, null); } catch { }
                     touched++;
                 }
+                else { db.enabled = true; touched++; }
             }
             string[] names = { "完全冻结", "软弹防泥鳅", "自定义4参", "恢复原样" };
-            return $"{names[Mathf.Clamp(mode, 0, 3)]} · 应用 {touched} 条，保护 {protectedBalls} 条，BP 接管 {locked} 条";
+            return $"已套用【{names[Mathf.Clamp(mode, 0, 3)]}】：处理 {touched} 条 DB，保护睾丸 {protectedBalls} 条";
         }
 
         private string KeepHeadDbOnly(OCIItem item)
@@ -778,13 +775,12 @@ namespace PenisWardrobePro
             foreach (var db in dbs)
             {
                 if (db == null) continue;
-                if (ControlledByBp(db)) { prot++; continue; }
                 string rName = db.m_Root != null ? db.m_Root.name : db.gameObject.name;
                 if (ProtectScrotum.Value && IsScrotumName(rName)) { prot++; continue; }
                 if (!kept) { db.enabled = true; kept = true; }
                 else { db.enabled = false; frozen++; }
             }
-            return $"保留 {(kept ? 1 : 0)} 条，冻结 {frozen} 条，跳过 {prot} 条";
+            return $"已保留链首 1 条 DB，冻结其余 {frozen} 条（保护睾丸 {prot} 条）";
         }
 
         private static void ClearCurves(DynamicBone db)
@@ -899,7 +895,7 @@ namespace PenisWardrobePro
             }
             if (_uiReady && _texBg != null) return;
             _uiReady = true;
-            var accent = new Color(0.66f, 0.32f, 0.09f, 1f);
+            var accent = new Color(0.95f, 0.56f, 0.22f, 1f);
             _texBg = MakeBorder(new Color(0.085f, 0.092f, 0.125f, 0.96f), new Color(0.36f, 0.28f, 0.22f, 0.92f));
             _texCard = MakeBorder(new Color(0.125f, 0.132f, 0.175f, 0.95f), new Color(0.26f, 0.23f, 0.24f, 0.88f));
             _texBtn = MakeBorder(new Color(0.175f, 0.185f, 0.245f, 1f), new Color(0.30f, 0.28f, 0.34f, 0.9f));
@@ -913,13 +909,13 @@ namespace PenisWardrobePro
             _stTitle = new GUIStyle(GUI.skin.label) { fontSize = 14, fontStyle = FontStyle.Bold, normal = { textColor = new Color(0.98f, 0.96f, 0.94f) } };
             _stSec = new GUIStyle(GUI.skin.label) { fontSize = 12, fontStyle = FontStyle.Bold, normal = { textColor = new Color(1f, 0.72f, 0.42f) }, margin = new RectOffset(0, 0, 2, 4) };
             _stLbl = new GUIStyle(GUI.skin.label) { fontSize = 12, normal = { textColor = new Color(0.94f, 0.95f, 0.98f) } };
-            _stSub = new GUIStyle(GUI.skin.label) { fontSize = 12, wordWrap = true, normal = { textColor = new Color(0.68f, 0.71f, 0.80f) } };
-            _stBtn = new GUIStyle(GUI.skin.button) { fontSize = 12, normal = { background = _texBtn, textColor = Color.white }, hover = { background = _texBtnAct, textColor = Color.white }, border = new RectOffset(2, 2, 2, 2), padding = new RectOffset(6, 6, 4, 4) };
+            _stSub = new GUIStyle(GUI.skin.label) { fontSize = 10, wordWrap = true, normal = { textColor = new Color(0.68f, 0.71f, 0.80f) } };
+            _stBtn = new GUIStyle(GUI.skin.button) { fontSize = 11, normal = { background = _texBtn, textColor = Color.white }, hover = { background = _texBtnAct, textColor = Color.white }, border = new RectOffset(2, 2, 2, 2), padding = new RectOffset(6, 6, 4, 4) };
             _stBtnAct = new GUIStyle(_stBtn) { fontStyle = FontStyle.Bold, normal = { background = _texBtnAct, textColor = Color.white } };
             _stBtnDanger = new GUIStyle(_stBtn) { fontStyle = FontStyle.Bold, normal = { background = _texBtnDanger, textColor = Color.white } };
             _stRow = new GUIStyle(_stBtn) { alignment = TextAnchor.MiddleLeft, padding = new RectOffset(8, 6, 4, 4) };
             _stPill = new GUIStyle(_stBtn) { fontSize = 12, fontStyle = FontStyle.Bold, normal = { background = _texPill, textColor = Color.white } };
-            _stBadge = new GUIStyle(GUI.skin.label) { fontSize = 12, fontStyle = FontStyle.Bold, wordWrap = true, normal = { textColor = new Color(0.96f, 0.86f, 0.70f) } };
+            _stBadge = new GUIStyle(GUI.skin.label) { fontSize = 11, fontStyle = FontStyle.Bold, wordWrap = true, normal = { textColor = new Color(0.30f, 0.88f, 0.58f) } };
             _stField = new GUIStyle(GUI.skin.textField) { fontSize = 12, normal = { background = _texField, textColor = Color.white }, focused = { background = _texField, textColor = Color.white }, padding = new RectOffset(6, 6, 4, 4) };
 
             if (_crispFont == null)
@@ -931,7 +927,7 @@ namespace PenisWardrobePro
             {
                 foreach (var st in new[] { _stWin, _stCard, _stTitle, _stSec, _stLbl, _stSub, _stBtn, _stBtnAct, _stBtnDanger, _stRow, _stPill, _stBadge, _stField })
                     if (st != null) st.font = _crispFont;
-                _stSub.fontSize = 12;
+                _stSub.fontSize = 11;
             }
         }
 
@@ -939,15 +935,9 @@ namespace PenisWardrobePro
         {
             EnsureUi();
             if (ShowCornerBtn.Value && !_showPanel)
-            {
                 _pillRect = GUI.Window(PillId, _pillRect, DrawPill, "", GUIStyle.none);
-                IMGUIUtils.EatInputInRect(_pillRect);
-            }
             if (_showPanel)
             {
-                _winRect.height = Mathf.Min(700f, Screen.height - 12f);
-                _winRect.y = Mathf.Clamp(_winRect.y, 0f, Screen.height - _winRect.height);
-                _winRect.x = Mathf.Clamp(_winRect.x, 0f, Mathf.Max(0f, Screen.width - _winRect.width));
                 _winRect = GUI.Window(WinId, _winRect, DrawWindow, "", _stWin);
                 IMGUIUtils.EatInputInRect(_winRect);
             }
@@ -969,34 +959,52 @@ namespace PenisWardrobePro
             if (!_catalogBuilt) BuildWardrobeCatalogIfNeeded();
             if (_charas.Count == 0) RefreshSceneState();
             OCIChar curChara = (_charas.Count > 0 && _selCharaIdx < _charas.Count) ? _charas[_selCharaIdx] : null;
+
+            // Header
             GUILayout.BeginHorizontal();
-            GUILayout.Label("道具衣橱 v1.5", _stTitle);
+            GUILayout.Label("★ 外挂阳具衣橱 · Penis Wardrobe Pro v1.5.1", _stTitle);
             GUILayout.FlexibleSpace();
-            if (GUILayout.Button("收起", _stBtn, GUILayout.Width(56f), GUILayout.Height(26f))) _showPanel = false;
+            if (GUILayout.Button("◆ BP 物理", _stBtn, GUILayout.Width(72f), GUILayout.Height(24f)))
+                SendItemToBpPro(_activeItem);
+            if (GUILayout.Button("收起", _stBtn, GUILayout.Width(48f), GUILayout.Height(24f))) _showPanel = false;
             GUILayout.EndHorizontal();
-            if (curChara == null)
+
+            // Character Switcher (Male & Female + Real Skin Swatches!)
+            GUILayout.BeginVertical(_stCard);
+            if (_charas.Count == 0)
             {
-                GUILayout.Label("请先在 Studio 添加角色。", _stLbl);
-                GUI.DragWindow(new Rect(0, 0, _winRect.width, 30f));
-                return;
+                GUILayout.Label("当前场景暂无角色。请先添加任意男/女角色。", _stSub);
             }
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("佩戴者", _stSec, GUILayout.Width(64f));
-            if (GUILayout.Button("上一位", _stBtn, GUILayout.Width(64f))) SelectChara(-1);
-            string name = (curChara.charInfo.fileParam?.fullname ?? curChara.treeNodeObject.textName).Trim();
-            GUILayout.Label(new GUIContent($" {name}  {_selCharaIdx + 1}/{_charas.Count}", GetSkinSwatch(curChara.charInfo)), _stLbl);
-            if (GUILayout.Button("下一位", _stBtn, GUILayout.Width(64f))) SelectChara(1);
-            GUILayout.EndHorizontal();
-            curChara = _charas[_selCharaIdx];
-            GUILayout.BeginHorizontal();
-            string[] tabs = { "穿戴", "手动微调", "预设" };
-            for (int i = 0; i < tabs.Length; i++)
-                if (GUILayout.Button(tabs[i], _tab == i ? _stBtnAct : _stBtn, GUILayout.Height(28f)))
+            else
+            {
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("目标角色：", _stLbl, GUILayout.Width(64f));
+                for (int i = 0; i < Mathf.Min(_charas.Count, 5); i++)
                 {
-                    _tab = i;
-                    _scroll = Vector2.zero;
+                    var ch = _charas[i];
+                    string sexTag = ch.charInfo.sex == 0 ? "男" : "女";
+                    string nm = (ch.charInfo.fileParam?.fullname ?? ch.treeNodeObject?.textName ?? $"角{i + 1}").Trim();
+                    if (nm.Length > 7) nm = nm.Substring(0, 7);
+                    var sw = GetSkinSwatch(ch.charInfo);
+                    var gc = sw != null ? new GUIContent($" [{sexTag}]{nm}", sw) : new GUIContent($"[{sexTag}]{nm}");
+                    if (GUILayout.Button(gc, _selCharaIdx == i ? _stBtnAct : _stBtn, GUILayout.Height(23f)))
+                    {
+                        _selCharaIdx = i;
+                        _activeItem = null;
+                        RefreshSceneState();
+                    }
                 }
+                GUILayout.EndHorizontal();
+            }
+            GUILayout.EndVertical();
+
+            // 3 Clear Tabs
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("① 衣橱换装 & 已装管理", _tab == 0 ? _stBtnAct : _stBtn, GUILayout.Height(27f))) _tab = 0;
+            if (GUILayout.Button("② 尺寸·位置·物理·材质", _tab == 1 ? _stBtnAct : _stBtn, GUILayout.Height(27f))) _tab = 1;
+            if (GUILayout.Button("③ 预设工坊", _tab == 2 ? _stBtnAct : _stBtn, GUILayout.Height(27f))) _tab = 2;
             GUILayout.EndHorizontal();
+
             _scroll = GUILayout.BeginScrollView(_scroll);
             if (_tab == 0) DrawTabWardrobe(curChara);
             else if (_tab == 1) DrawTabTuning(curChara);
@@ -1004,54 +1012,56 @@ namespace PenisWardrobePro
             GUILayout.EndScrollView();
 
             if (Time.unscaledTime < _toastUntil && !string.IsNullOrEmpty(_toast))
-                GUILayout.Label(_toast, _stBadge);
+                GUILayout.Label("✓ " + _toast, _stBadge);
+
+            GUILayout.Label("Ctrl+Shift+P 开关 · 默认替换模式不叠根 · 卸载真删场景 3D 道具", _stSub);
             GUI.DragWindow(new Rect(0, 0, _winRect.width, 30f));
         }
 
-        private void SelectChara(int step)
-        {
-            _selCharaIdx = (_selCharaIdx + step + _charas.Count) % _charas.Count;
-            _activeItem = null;
-            _attachedPage = 0;
-            _scroll = Vector2.zero;
-            RefreshSceneState();
-        }
-
+        // ==================== TAB 1: WARDROBE & EQUIPPED LIST ====================
         private void DrawTabWardrobe(OCIChar curChara)
         {
+            // Card 1: Replace vs Multi Mode
+            GUILayout.BeginVertical(_stCard);
+            GUILayout.Label("换装模式（单根替换 / 多根叠装）", _stSec);
             GUILayout.BeginHorizontal();
-            if (GUILayout.Button("替换所选款", ReplaceMode.Value ? _stBtnAct : _stBtn, GUILayout.Height(26f))) ReplaceMode.Value = true;
-            if (GUILayout.Button("叠加穿戴", !ReplaceMode.Value ? _stBtnAct : _stBtn, GUILayout.Height(26f))) ReplaceMode.Value = false;
-            if (GUILayout.Button(_showOptions ? "收起选项" : "穿戴选项", _stBtn, GUILayout.Height(26f))) _showOptions = !_showOptions;
+            if (GUILayout.Button(ReplaceMode.Value ? "● 替换模式（点新款自动换掉旧根）" : "○ 替换模式", ReplaceMode.Value ? _stBtnAct : _stBtn, GUILayout.Height(25f)))
+                ReplaceMode.Value = true;
+            if (GUILayout.Button(!ReplaceMode.Value ? "● 叠装多根模式（双龙/三根）" : "○ 叠装多根", !ReplaceMode.Value ? _stBtnAct : _stBtn, GUILayout.Height(25f)))
+                ReplaceMode.Value = false;
             GUILayout.EndHorizontal();
-            if (_showOptions)
-            {
+            GUILayout.Space(3f);
             GUILayout.BeginHorizontal();
             if (GUILayout.Button(InheritTransformOnReplace.Value ? "● 换新款继承位置与尺寸" : "○ 换新款重置位置尺寸", InheritTransformOnReplace.Value ? _stBtnAct : _stBtn, GUILayout.Height(22f)))
                 InheritTransformOnReplace.Value = !InheritTransformOnReplace.Value;
             if (GUILayout.Button(AutoMatchSkinColor.Value ? "● 自动匹配角色肤色" : "○ 保持道具原色", AutoMatchSkinColor.Value ? _stBtnAct : _stBtn, GUILayout.Height(22f)))
                 AutoMatchSkinColor.Value = !AutoMatchSkinColor.Value;
             GUILayout.EndHorizontal();
-            }
+            GUILayout.EndVertical();
 
             // Card 2: Currently Equipped Items on Target Character (WITH REAL UNINSTALL!)
             GUILayout.BeginVertical(_stCard);
             GUILayout.BeginHorizontal();
-            GUILayout.Label($"已穿戴　{_equippedOnChara.Count} 件", _stSec);
+            GUILayout.Label($"当前角色已装备的外挂（{_equippedOnChara.Count} 件）", _stSec);
             GUILayout.FlexibleSpace();
             if (GUILayout.Button(_showAllAttached ? "仅看阳具" : "看全部挂件", _stBtn, GUILayout.Width(74f), GUILayout.Height(20f)))
             { _showAllAttached = !_showAllAttached; RefreshSceneState(); }
+            if (_equippedOnChara.Count > 0 && GUILayout.Button("清空全部", _stBtnDanger, GUILayout.Width(64f), GUILayout.Height(20f)))
+            {
+                var snap = new List<OCIItem>(_equippedOnChara);
+                foreach (var it in snap) DeleteItemReally(it);
+                RefreshSceneState();
+                Toast($"已从场景真正卸载删除 {snap.Count} 件外挂");
+            }
             GUILayout.EndHorizontal();
 
             if (_equippedOnChara.Count == 0)
             {
-                GUILayout.Label("从下方选款穿戴，再点「去对齐」。", _stSub);
+                GUILayout.Label("该角色身上暂无已装备外挂。在下方衣橱点任意一款即可直接装备！", _stSub);
             }
             else
             {
-                DrawPages(ref _attachedPage, _equippedOnChara.Count);
-                int endIndex = Mathf.Min(_equippedOnChara.Count, (_attachedPage + 1) * PageSize);
-                for (int i = _attachedPage * PageSize; i < endIndex; i++)
+                for (int i = 0; i < _equippedOnChara.Count; i++)
                 {
                     var it = _equippedOnChara[i];
                     if (it == null || it.treeNodeObject == null) continue;
@@ -1062,33 +1072,31 @@ namespace PenisWardrobePro
                     {
                         _activeItem = it;
                         Studio.Studio.Instance?.treeNodeCtrl?.SelectSingle(it.treeNodeObject);
-                        Toast("已选中 " + nm);
+                        Toast("已选中：" + nm + "（可直接拉坐标轴或切到②页精调）");
                     }
-                    if (GUILayout.Button("去对齐", _stBtnAct, GUILayout.Width(66f), GUILayout.Height(25f)))
+                    if (GUILayout.Button("送BP插", _stBtnAct, GUILayout.Width(54f), GUILayout.Height(25f)))
                     {
                         _activeItem = it;
                         SendItemToBpPro(it);
                     }
                     bool vis = it.treeNodeObject.visible;
-                    if (GUILayout.Button(vis ? "隐藏" : "显示", vis ? _stBtn : _stBtnAct, GUILayout.Width(50f), GUILayout.Height(25f)))
+                    if (GUILayout.Button(vis ? "显" : "隐", vis ? _stBtn : _stBtnAct, GUILayout.Width(28f), GUILayout.Height(25f)))
                         it.treeNodeObject.SetVisible(!vis);
-                    if (GUILayout.Button("移除", _stBtnDanger, GUILayout.Width(48f), GUILayout.Height(25f)))
+                    if (GUILayout.Button("真卸载", _stBtnDanger, GUILayout.Width(52f), GUILayout.Height(25f)))
                     {
-                        bool removed = DeleteItemReally(it);
+                        DeleteItemReally(it);
                         RefreshSceneState();
-                        Toast(removed ? "已移除 " + nm : "移除失败，请检查工作区");
-                        GUILayout.EndHorizontal();
+                        Toast("已从角色和场景中彻底卸载：" + nm);
                         break;
                     }
                     GUILayout.EndHorizontal();
                 }
-                DrawPages(ref _attachedPage, _equippedOnChara.Count);
             }
             GUILayout.EndVertical();
 
             // Card 3: Full Penis Wardrobe Catalog (Categories + Bilingual Names + Crisp Pagination!)
             GUILayout.BeginVertical(_stCard);
-            GUILayout.Label(_catalogBuilt ? $"选择款式　{_wardrobeCatalog.Count} 款" : "正在加载物品库…", _stSec);
+            GUILayout.Label($"已安装阳具衣橱（共 {_wardrobeCatalog.Count} 款 · 点击即{(ReplaceMode.Value ? "替换" : "叠装")}）", _stSec);
 
             // 5 Category Tabs (concise labels so all 5 fit cleanly without clipping!)
             GUILayout.BeginHorizontal();
@@ -1163,7 +1171,7 @@ namespace PenisWardrobePro
             GUILayout.EndVertical();
 
             // Optional Full 44k Catalog Search (for oddly named custom mods)
-            if (GUILayout.Button(_showFullSearch ? "收起全库搜索" : "搜索 Studio 全部物品", _stBtn, GUILayout.Height(24f)))
+            if (GUILayout.Button(_showFullSearch ? "▾ 收起全 44,000+ 物品库自由搜索" : "▸ 展开全 44,000+ 物品库自由搜索（搜特殊名字的 mod）", _stBtn, GUILayout.Height(24f)))
                 _showFullSearch = !_showFullSearch;
 
             if (_showFullSearch)
@@ -1174,7 +1182,6 @@ namespace PenisWardrobePro
                 if (GUILayout.Button("搜索全库", _stBtnAct, GUILayout.Width(72f), GUILayout.Height(24f)))
                 {
                     _fullSearchHits.Clear();
-                    _searchPage = 0;
                     string q = (_fullSearchQuery ?? "").Trim();
                     if (!string.IsNullOrEmpty(q) && Studio.Info.Instance?.dicItemLoadInfo != null)
                     {
@@ -1184,36 +1191,20 @@ namespace PenisWardrobePro
                                 {
                                     if (n.Value?.name != null && n.Value.name.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
                                     {
-                                        _fullSearchHits.Add(new CatalogItemEntry
-                                        {
-                                            Group = g.Key, Category = c.Key, No = n.Key, Name = n.Value.name,
-                                            ZhLabel = BuildFriendlyZhLabel(n.Value.name)
-                                        });
+                                        _fullSearchHits.Add(new CatalogItemEntry { Group = g.Key, Category = c.Key, No = n.Key, Name = n.Value.name });
+                                        if (_fullSearchHits.Count >= 30) break;
                                     }
                                 }
                     }
                 }
                 GUILayout.EndHorizontal();
-                DrawPages(ref _searchPage, _fullSearchHits.Count);
-                foreach (var h in _fullSearchHits.Skip(_searchPage * PageSize).Take(PageSize))
+                foreach (var h in _fullSearchHits)
                 {
-                    if (GUILayout.Button($"＋ {h.ZhLabel}  [{h.Key}]", _stRow, GUILayout.Height(23f)))
+                    if (GUILayout.Button($"＋ {h.Name}  [{h.Key}]", _stRow, GUILayout.Height(23f)))
                         EquipOrReplace(curChara, h.Group, h.Category, h.No, h.Name);
                 }
-                DrawPages(ref _searchPage, _fullSearchHits.Count);
                 GUILayout.EndVertical();
             }
-        }
-        private void DrawPages(ref int page, int count)
-        {
-            int pages = Mathf.Max(1, (count + PageSize - 1) / PageSize);
-            page = Mathf.Clamp(page, 0, pages - 1);
-            if (pages == 1) return;
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button("上一页", _stBtn)) page = Mathf.Max(0, page - 1);
-            GUILayout.Label($"{page + 1} / {pages}", _stLbl);
-            if (GUILayout.Button("下一页", _stBtn)) page = Mathf.Min(pages - 1, page + 1);
-            GUILayout.EndHorizontal();
         }
 
         private void DrawPaginationBar(int totalPages, int totalItems)
@@ -1235,7 +1226,7 @@ namespace PenisWardrobePro
             if (_activeItem == null || _activeItem.objectItem == null)
             {
                 GUILayout.BeginVertical(_stCard);
-                GUILayout.Label("当前未选中任何已装备的阳具。请先在「穿戴」给角色装备并点选一根。", _stSub);
+                GUILayout.Label("当前未选中任何已装备的阳具。请先在「① 衣橱换装」给角色装备并点选一根。", _stSub);
                 GUILayout.EndVertical();
                 return;
             }
@@ -1245,11 +1236,14 @@ namespace PenisWardrobePro
             GUILayout.BeginHorizontal();
             GUILayout.Label($"正在精调：{actName}", _stSec);
             GUILayout.FlexibleSpace();
-            if (GUILayout.Button("去对齐", _stBtnAct, GUILayout.Width(72f), GUILayout.Height(22f)))
+            if (GUILayout.Button("● 送入 BP Pro 弯曲插入 ➔", _stBtnAct, GUILayout.Width(156f), GUILayout.Height(22f)))
                 SendItemToBpPro(_activeItem);
+            if (_activeItem.guideObject != null && GUILayout.Button("↺ 朝前摆正", _stBtn, GUILayout.Width(72f), GUILayout.Height(22f)))
+            { _activeItem.guideObject.changeAmount.rot = new Vector3(90f, 0f, 0f); Toast("已将阳具朝前摆正 (RotX=90°)"); }
             if (curChara != null && GUILayout.Button("匹配肤色", _stBtn, GUILayout.Width(64f), GUILayout.Height(22f)))
                 Toast(ApplyCharaSkinTone(_activeItem, curChara));
             GUILayout.EndHorizontal();
+
             // 1. 3-Axis Independent Sizing
             GetScales(_activeItem, out float girth, out float length, out float balls);
             float nG = DrawStepSlider("茎干粗细 ×", girth, 0.2f, 4.0f, 0.05f, 1.0f, "x");
@@ -1283,11 +1277,9 @@ namespace PenisWardrobePro
                 GUILayout.EndVertical();
             }
 
-            if (GUILayout.Button(_showDynamics ? "收起物理" : "动态骨 · 弹性与阻尼", _stBtn, GUILayout.Height(28f))) _showDynamics = !_showDynamics;
-            if (_showDynamics)
-            {
+            // 3. Anti-Loach DynamicBone Full Manual 4-Param Control
             GUILayout.BeginVertical(_stCard);
-            GUILayout.Label("动态骨设置", _stSec);
+            GUILayout.Label("防「泥鳅乱甩」DynamicBone 完整手动微调", _stSec);
             GUILayout.BeginHorizontal();
             if (GUILayout.Button("软弹防泥鳅", DefaultDbMode.Value == 1 ? _stBtnAct : _stBtn, GUILayout.Height(24f))) { DefaultDbMode.Value = 1; Toast(ApplyDbPolicy(_activeItem, 1)); }
             if (GUILayout.Button("完全冻结", DefaultDbMode.Value == 0 ? _stBtnAct : _stBtn, GUILayout.Height(24f))) { DefaultDbMode.Value = 0; Toast(ApplyDbPolicy(_activeItem, 0)); }
@@ -1316,10 +1308,10 @@ namespace PenisWardrobePro
                     Toast(ApplyDbPolicy(_activeItem, 2));
             }
             GUILayout.EndVertical();
-            }
-            if (GUILayout.Button(_showMaterials ? "收起材质" : "材质预设", _stBtn, GUILayout.Height(28f))) _showMaterials = !_showMaterials;
-            if (!_showMaterials) return;
+
+            // 4. MaterialEditor Presets (100% Compatible with KoiPenisKit/*.json!)
             GUILayout.BeginVertical(_stCard);
+            GUILayout.Label("写实材质预设库（直读 BepInEx/plugins/KoiPenisKit/*.json）", _stSec);
             GUILayout.BeginHorizontal();
             if (GUILayout.Button(_matForceRemap ? "● 强制跨模型映射" : "○ 安全匹配材质名(不白模)", _matForceRemap ? _stBtnAct : _stBtn, GUILayout.Height(22f)))
                 _matForceRemap = !_matForceRemap;
@@ -1400,7 +1392,6 @@ namespace PenisWardrobePro
                         _presets.RemoveAt(i);
                         SavePresets();
                         Toast("已删除预设：" + p.Name);
-                        GUILayout.EndHorizontal();
                         break;
                     }
                     GUILayout.EndHorizontal();

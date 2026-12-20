@@ -64,7 +64,7 @@ namespace BetterPenetrationPro
     /// KKS BetterPenetration Pro v6.6.0
     /// Clean 3-Tier Studio Architecture: [① 基础交互 (裸装干净)] · [② 扩展玩法 (避孕套/飞机杯/外挂C1曲线)] · [③ 预设工坊 (自定义+A/B对比)]
     /// </summary>
-    [BepInPlugin("org.claude.kks.bp.pro", "真实交互物理引擎 · BetterPenetration Pro", "6.8.0")]
+    [BepInPlugin("org.claude.kks.bp.pro", "真实交互物理引擎 · BetterPenetration Pro", "6.9.0")]
     [BepInDependency("animal42069.KKSbetterpenetration", BepInDependency.DependencyFlags.SoftDependency)]
     [BepInDependency("marco.kkapi", BepInDependency.DependencyFlags.SoftDependency)]
     public class BetterPenetrationProPlugin : BaseUnityPlugin
@@ -79,8 +79,11 @@ namespace BetterPenetrationPro
         private Vector2 _scroll = Vector2.zero;
 
         private bool _showPanel = false;
-        private int _mainTab = 0;         // 0=基础交互, 1=扩展玩法, 2=预设工坊
-        private int _extSubTab = 0;       // 0=避孕套, 1=飞机杯, 2=外挂道具
+        private int _mainTab, _extSubTab, _itemPage, _lastSpot = 1;
+        private bool _showItems, _showPhysics, _showDiagnostics;
+        private string _itemQuery = "";
+        private static readonly string[] Tabs = { "道具对齐", "原生 BP", "其他道具", "预设" };
+        private static readonly string[] Spots = { "关闭", "阴道", "后庭", "口腔" };
         private bool _expandAdvanced = false;
         private bool _expandRootTune = false;
         private bool _expandNativeBp = false;
@@ -169,7 +172,7 @@ namespace BetterPenetrationPro
         {
             Instance = this;
 
-            DetachFromLeftPanel = Config.Bind("01. 面板与入口", "从 Studio 左侧状态栏独立", true, "隐藏左侧原版 Better Penetration 控件，统一使用本独立面板。");
+            DetachFromLeftPanel = Config.Bind("01. 面板与入口", "从 Studio 左侧状态栏独立", false, "隐藏左侧原版 BP 栏。可在原生 BP 页恢复显示。");
             ShowCornerPill = Config.Bind("01. 面板与入口", "显示左上角快捷胶囊按钮", true, "在屏幕边缘显示可拖动胶囊按钮，一键展开/收起面板。");
             ToggleKey = Config.Bind("01. 面板与入口", "快捷键", new KeyboardShortcut(KeyCode.P, KeyCode.LeftControl, KeyCode.LeftAlt), "开关 BetterPenetration Pro 面板。");
 
@@ -188,7 +191,7 @@ namespace BetterPenetrationPro
             catch (Exception ex) { Logger.LogWarning("SceneSaveLoad registration skipped: " + ex.Message); }
 
             InitReflectionAndPatch();
-            Logger.LogInfo("BetterPenetration Pro v6.6.0 loaded (C1 Bezier Multi-Bone External Prop Solver + Optional Self-Target U-Loop + ItemFKCtrl Guard + Genital Outline Softening, Hotkey: Ctrl+Alt+P)");
+            Logger.LogInfo($"BetterPenetration Pro {Info.Metadata.Version} loaded, FK guard={ToyEngine.FkGuardInstalled}");
         }
 
         private void InitReflectionAndPatch()
@@ -208,7 +211,10 @@ namespace BetterPenetrationPro
                     _miFkTargetUpdate = AccessTools.Method(tiType, "Update");
                 }
                 if (fkLate != null && _fiFkListBones != null && _fiFkTargetGo != null && _miFkTargetUpdate != null)
-                    _harmony.Patch(fkLate, prefix: new HarmonyMethod(AccessTools.Method(typeof(BetterPenetrationProPlugin), nameof(ItemFKCtrlLateUpdatePrefix))));
+                {
+                        _harmony.Patch(fkLate, prefix: new HarmonyMethod(AccessTools.Method(typeof(BetterPenetrationProPlugin), nameof(ItemFKCtrlLateUpdatePrefix))));
+                    ToyEngine.FkGuardInstalled = true;
+                }
             }
             catch (Exception ex) { Logger.LogWarning("ItemFKCtrl patch skipped: " + ex.Message); }
 
@@ -238,10 +244,6 @@ namespace BetterPenetrationPro
             _piMaxPull = AccessTools.Property(_bpCtrlType, "MaxPull");
             _piPullRate = AccessTools.Property(_bpCtrlType, "PullRate");
             _piReturnRate = AccessTools.Property(_bpCtrlType, "ReturnRate");
-
-            var regBasic = _studioBpType != null ? AccessTools.Method(_studioBpType, "RegisterStudioControllerBasic") : null;
-            if (regBasic != null)
-                _harmony.Patch(regBasic, prefix: new HarmonyMethod(AccessTools.Method(typeof(BetterPenetrationProPlugin), nameof(SuppressLeftPanelPrefix))));
 
             var danAgentType = AccessTools.TypeByName("Core_BetterPenetration.DanAgent");
             var adjustPull = danAgentType != null ? AccessTools.Method(danAgentType, "AdjustPullBones") : null;
@@ -279,6 +281,17 @@ namespace BetterPenetrationPro
             if (HideGenitalOutline.Value) ApplyGenitalOutlineMode(true);
             if (DetachFromLeftPanel.Value) TryHideExistingLeftPanelCategory();
         }
+        private void OnEnable() => Camera.onPreCull += ToyEngine.BeforeRender;
+
+        private void OnDisable()
+        {
+            Camera.onPreCull -= ToyEngine.BeforeRender;
+            ToyEngine.DisposeAll();
+            RestoreAllSuctionBones();
+            if (_leftPanelCleaned) SetNativeLeftPanelVisible(true);
+        }
+
+        public bool OwnsDynamicBone(DynamicBone db) => ToyEngine.OwnsDynamicBone(db);
 
         private void OnDestroy()
         {
@@ -325,10 +338,13 @@ namespace BetterPenetrationPro
         {
             _showPanel = true;
             _mainTab = 0;
+            _scroll = Vector2.zero;
+            _showItems = false;
             RefreshCharaLists();
             if (item != null)
             {
-                ToyEngine.PreferredTargetFemale = _preferredFemale;
+                if (ToyEngine.PreferredTargetFemale == ExternalPropAndToyEngine.GetPropOwnerChara(item) && !ToyEngine.AllowSelfTarget)
+                    ToyEngine.PreferredTargetFemale = null;
                 ShowToast(ToyEngine.BindSpecificItem(item, TightWrapRadiusMm.Value));
             }
         }
@@ -340,11 +356,11 @@ namespace BetterPenetrationPro
                 if (BepInEx.Bootstrap.Chainloader.PluginInfos.TryGetValue("org.claude.kks.peniswardrobe.pro", out var info) && info?.Instance != null)
                 {
                     var mi = AccessTools.Method(info.Instance.GetType(), "OpenPanelForChara");
-                    if (mi != null) { mi.Invoke(info.Instance, new object[] { target }); return; }
+                    if (mi != null) { mi.Invoke(info.Instance, new object[] { target }); _showPanel = false; return; }
                 }
             }
-            catch { }
-            ShowToast("请按 Ctrl+Shift+P 或点右下角「★ 阳具衣橱」打开换装面板");
+            catch (Exception ex) { Logger.LogWarning(ex.GetBaseException().Message); }
+            ShowToast("衣橱未连接，可直接选择场景道具");
         }
 
         internal void OnSceneChanged(bool loadedNewScene)
@@ -355,7 +371,9 @@ namespace BetterPenetrationPro
             RestoreAllSuctionBones();
             _maleList.Clear();
             _femaleList.Clear();
-            _preferredFemale = null;
+            _preferredFemale = ToyEngine.PreferredTargetFemale = null;
+            _showItems = false;
+            _scroll = Vector2.zero;
             _selectedMaleIdx = 0;
             if (loadedNewScene) StartCoroutine(DelayedPostSceneLoadRepair());
         }
@@ -406,11 +424,12 @@ namespace BetterPenetrationPro
             RefreshCharaLists();
             RepairAllLiveControllers();
             if (HideGenitalOutline.Value) ApplyGenitalOutlineMode(true);
-            Logger.LogInfo($"[BP Pro v6.3] Scene calibrated ({_maleList.Count} male/futa, {_femaleList.Count} female, hideOutline={HideGenitalOutline.Value}).");
+            Logger.LogInfo($"[BP Pro {Info.Metadata.Version}] Scene calibrated ({_maleList.Count} male/futa, {_femaleList.Count} female, hideOutline={HideGenitalOutline.Value}).");
         }
 
         private void Update()
         {
+            ToyEngine.CheckNextFrame();
             if (ToggleKey.Value.IsDown()) _showPanel = !_showPanel;
 
             if (Time.unscaledTime >= _nextCharaScan)
@@ -736,10 +755,18 @@ namespace BetterPenetrationPro
         private void OnGUI()
         {
             ModernUiStyle.EnsureInit();
+            ModernUiStyle.StatusBadge.wordWrap = true;
+            ModernUiStyle.LabelSub.fontSize = 12;
             if (ShowCornerPill.Value && !_showPanel)
+            {
                 _pillRect = GUI.Window(PillWindowId, _pillRect, DrawCornerPill, "", GUIStyle.none);
+                IMGUIUtils.EatInputInRect(_pillRect);
+            }
             if (_showPanel)
             {
+                _winRect.height = Mathf.Min(668f, Screen.height - 12f);
+                _winRect.y = Mathf.Clamp(_winRect.y, 0f, Screen.height - _winRect.height);
+                _winRect.x = Mathf.Clamp(_winRect.x, 0f, Mathf.Max(0f, Screen.width - _winRect.width));
                 _winRect = GUI.Window(MainWindowId, _winRect, DrawMainPanel, "", ModernUiStyle.WindowStyle);
                 // Official KKAPI input-blocker: prevents scrolling/clicking panel from moving Studio 3D camera!
                 IMGUIUtils.EatInputInRect(_winRect);
@@ -748,146 +775,42 @@ namespace BetterPenetrationPro
 
         private void DrawCornerPill(int id)
         {
-            if (GUI.Button(new Rect(0, 0, _pillRect.width, _pillRect.height), "● BP Pro 交互", ModernUiStyle.PillButton))
+            if (GUI.Button(new Rect(0, 0, _pillRect.width, _pillRect.height), "BP 对齐", ModernUiStyle.PillButton))
                 _showPanel = true;
             GUI.DragWindow(new Rect(0, 0, _pillRect.width, 8));
         }
 
         private void DrawMainPanel(int id)
         {
-            if (_maleList.Count == 0 && _femaleList.Count == 0) RefreshCharaLists();
-            ChaControl curMale = (_maleList.Count > 0 && _selectedMaleIdx < _maleList.Count) ? _maleList[_selectedMaleIdx] : null;
-            MonoBehaviour bp = (curMale != null && _bpCtrlType != null) ? curMale.GetComponent(_bpCtrlType) as MonoBehaviour : null;
-
-            // Header
             GUILayout.BeginHorizontal();
-            GUILayout.Label("◆ BetterPenetration Pro", ModernUiStyle.HeaderTitle);
+            GUILayout.Label("BP 对齐 v6.9", ModernUiStyle.HeaderTitle);
             GUILayout.FlexibleSpace();
-            GUILayout.Label("v6.8", ModernUiStyle.LabelSub, GUILayout.Width(32f));
-            if (GUILayout.Button("★ 阳具衣橱", ModernUiStyle.BtnDefault, GUILayout.Width(76f), GUILayout.Height(24f)))
-                OpenWardrobeProPanel(ToyEngine.BoundPropOwner ?? curMale ?? (_femaleList.Count > 0 ? _femaleList[0] : null));
-            if (GUILayout.Button("收起", ModernUiStyle.BtnDefault, GUILayout.Width(48f), GUILayout.Height(24f))) _showPanel = false;
+            if (GUILayout.Button("收起", ModernUiStyle.BtnDefault, GUILayout.Width(56f))) _showPanel = false;
             GUILayout.EndHorizontal();
-
-            // Compact Status + Character Switcher Bar (Supports Male BP AND Female External Penis Props!)
-            GUILayout.BeginVertical(ModernUiStyle.CardStyle);
-            string statusLine = "等待角色或外挂阳具（支持男角与女角外挂）";
-            Color badgeCol = ModernUiStyle.ColAmber;
-            SuctionState activeSt = null;
-            int curTargetMode = 0;
-            bool bpEnabled = false;
-
-            if (curMale != null && bp != null)
-            {
-                bpEnabled = bp.enabled;
-                curTargetMode = (int)(_piDanAutoTarget?.GetValue(bp, null) ?? 0);
-                string[] modeNames = { "关闭", "阴道", "后庭", "口腔" };
-                string mName = (curTargetMode >= 0 && curTargetMode < 4) ? modeNames[curTargetMode] : "未知";
-                var colAgent = _fiColAgent?.GetValue(bp);
-                ChaControl targetFem = colAgent != null ? AccessTools.Field(colAgent.GetType(), "m_collisionCharacter")?.GetValue(colAgent) as ChaControl : null;
-                string extTag = (ToyEngine.CondomEnabled ? " · [戴套]" : "") + (ToyEngine.OnaholeActive ? " · [飞机杯]" : "") + (ToyEngine.BoundPropItem != null ? " · [外挂]" : "");
-
-                if (bpEnabled && targetFem != null)
-                {
-                    _suctionStates.TryGetValue(targetFem, out activeSt);
-                    string femName = (targetFem.fileParam?.fullname ?? targetFem.name).Trim();
-                    string depthTxt = activeSt != null ? $"{activeSt.LiveDepthCm:F1}cm · {activeSt.LivePhase}" : "已对接";
-                    statusLine = $"● [{femName}] ({mName})  |  {depthTxt}{extTag}";
-                    badgeCol = ModernUiStyle.ColGreen;
-                }
-                else statusLine = $"○ [{(curMale.fileParam?.fullname ?? curMale.name).Trim()}] 待对接 ({mName}){extTag}";
-            }
-            else if (ToyEngine.BoundPropItem != null)
-            {
-                string[] modeNames = { "关闭", "阴道", "后庭", "口腔" };
-                string mName = (ToyEngine.BoundPropTargetMode >= 0 && ToyEngine.BoundPropTargetMode < 4) ? modeNames[ToyEngine.BoundPropTargetMode] : "未知";
-                string ownerName = ToyEngine.BoundPropOwner != null ? (ToyEngine.BoundPropOwner.fileParam?.fullname ?? ToyEngine.BoundPropOwner.name).Trim() : "场景道具";
-                if (ToyEngine.IsSelfTargetBlocked)
-                {
-                    statusLine = $"⚠ 道具挂在 [{ownerName}] 身上：请把受方切给搭档，或打开下方「允许对准自身（自交 U 弯）」";
-                    badgeCol = ModernUiStyle.ColAmber;
-                }
-                else
-                {
-                    statusLine = $"● 外挂 [{ownerName}·{ToyEngine.BoundPropName}] → [{ToyEngine.BoundPropTargetName}] ({mName} · {ToyEngine.BoundPropModeTag})";
-                    badgeCol = ToyEngine.BoundPropTargetMode > 0 ? ModernUiStyle.ColGreen : ModernUiStyle.ColAmber;
-                }
-            }
-            else if (_femaleList.Count > 0)
-            {
-                statusLine = "○ 女角色 / 外挂模式就绪 · 在下方点选外挂阳具即可直接驱动";
-                badgeCol = ModernUiStyle.ColAccent;
-            }
-
-            ModernUiStyle.StatusBadge.normal.textColor = badgeCol;
-            GUILayout.Label(statusLine, ModernUiStyle.StatusBadge);
-
-            if (activeSt != null)
-                ModernUiStyle.DrawProgressBar(Mathf.Clamp01(activeSt.LiveDepthCm / 12f), ModernUiStyle.ColAccent,
-                    $"深入 {activeSt.LiveDepthCm:F1}cm   速度 {activeSt.LiveVelCmS:+0.0;-0.0;0.0}cm/s   拉扯 {activeSt.CurrentAxialOffset * 1000f:+0.0;-0.0;0.0}mm");
-            else if (ToyEngine.BoundPropItem != null)
-                ModernUiStyle.DrawProgressBar(Mathf.Clamp01(ToyEngine.BoundPropDepthCm / 14f), ModernUiStyle.ColGreen,
-                    $"外挂 [{ToyEngine.BoundPropName}] 深入 {ToyEngine.BoundPropDepthCm:F1}cm · 距入口 {ToyEngine.BoundPropDistCm:F1}cm · {ToyEngine.BoundPropPhase}");
-
-            if (_maleList.Count > 1 || _femaleList.Count >= 1)
-            {
-                if (_maleList.Count > 1)
-                {
-                    GUILayout.BeginHorizontal();
-                    GUILayout.Label("攻方:", ModernUiStyle.LabelSub, GUILayout.Width(36f));
-                    for (int i = 0; i < _maleList.Count; i++)
-                    {
-                        string mn = (_maleList[i].fileParam?.fullname ?? _maleList[i].name).Trim();
-                        if (DrawCharaSwatchButton(_maleList[i], mn, i == _selectedMaleIdx, 22f))
-                            _selectedMaleIdx = i;
-                    }
-                    GUILayout.EndHorizontal();
-                }
-                if (_femaleList.Count >= 1)
-                {
-                    GUILayout.BeginHorizontal();
-                    GUILayout.Label("受方:", ModernUiStyle.LabelSub, GUILayout.Width(36f));
-                    if (GUILayout.Button("自动最近", _preferredFemale == null ? ModernUiStyle.BtnActive : ModernUiStyle.BtnDefault, GUILayout.Height(22f)))
-                    { _preferredFemale = null; ToyEngine.SetBoundPropTargetFemale(null); ForceReTarget(bp); }
-                    for (int i = 0; i < _femaleList.Count; i++)
-                    {
-                        var fem = _femaleList[i];
-                        string fn = (fem.fileParam?.fullname ?? fem.name).Trim();
-                        string tag = (ToyEngine.BoundPropOwner == fem) ? fn + "(佩戴者)" : fn;
-                        if (DrawCharaSwatchButton(fem, tag, _preferredFemale == fem, 22f))
-                        { _preferredFemale = fem; ToyEngine.SetBoundPropTargetFemale(fem); ForceReTarget(bp); ShowToast($"已锁定受方目标：{fn}"); }
-                    }
-                    GUILayout.EndHorizontal();
-                }
-            }
-            GUILayout.EndVertical();
-
-            GUILayout.Space(4f);
-
-            // 3 ULTRA-CLEAN MAIN TABS!
             GUILayout.BeginHorizontal();
-            if (GUILayout.Button("① 基础交互", _mainTab == 0 ? ModernUiStyle.TabActive : ModernUiStyle.TabDefault)) _mainTab = 0;
-            if (GUILayout.Button("② 扩展玩法", _mainTab == 1 ? ModernUiStyle.TabActive : ModernUiStyle.TabDefault)) _mainTab = 1;
-            if (GUILayout.Button("③ 预设工坊", _mainTab == 2 ? ModernUiStyle.TabActive : ModernUiStyle.TabDefault)) _mainTab = 2;
-            GUILayout.EndHorizontal();
-
-            GUILayout.Space(4f);
-            _scroll = GUILayout.BeginScrollView(_scroll);
-
-            if (_mainTab == 0) DrawTabBasic(curMale, bp, bpEnabled, curTargetMode);
-            else if (_mainTab == 1) DrawTabExtensions(curMale);
-            else DrawTabPresets(curMale, bp);
-
-            GUILayout.EndScrollView();
-
-            if (Time.unscaledTime < _toastUntil && !string.IsNullOrEmpty(_toastMsg))
+            for (int i = 0; i < Tabs.Length; i++)
             {
-                GUILayout.Space(3f);
-                ModernUiStyle.StatusBadge.normal.textColor = ModernUiStyle.ColGreen;
-                GUILayout.Label("✓ " + _toastMsg, ModernUiStyle.StatusBadge);
+                if (GUILayout.Button(Tabs[i], _mainTab == i ? ModernUiStyle.TabActive : ModernUiStyle.TabDefault))
+                {
+                    _mainTab = i;
+                    _scroll = Vector2.zero;
+                }
             }
-
-            GUILayout.Label("Ctrl+Alt+P 开关面板 · 基础默认干净裸装 · 参数随场景保存", ModernUiStyle.LabelSub);
+            GUILayout.EndHorizontal();
+            _scroll = GUILayout.BeginScrollView(_scroll);
+            if (_mainTab != 0 && _maleList.Count > 0)
+            {
+                GUILayout.Label("原生角色", ModernUiStyle.LabelSub);
+                DrawCharacters(_maleList, _maleList[_selectedMaleIdx], ch => _selectedMaleIdx = _maleList.IndexOf(ch));
+            }
+            var male = _maleList.Count > 0 ? _maleList[_selectedMaleIdx] : null;
+            var bp = male != null && _bpCtrlType != null ? male.GetComponent(_bpCtrlType) as MonoBehaviour : null;
+            if (_mainTab == 0) DrawPropAlignment(male);
+            else if (_mainTab == 1) DrawNative(bp);
+            else if (_mainTab == 2) DrawTabExtensions(male);
+            else DrawTabPresets(male, bp);
+            GUILayout.EndScrollView();
+            if (Time.unscaledTime < _toastUntil) GUILayout.Label(_toastMsg, ModernUiStyle.LabelSub);
             GUI.DragWindow(new Rect(0, 0, _winRect.width, 32f));
         }
 
@@ -900,53 +823,52 @@ namespace BetterPenetrationPro
         }
 
         // ==================== TAB 1: 基础交互 (CLEAN NAKED DEFAULT) ====================
-        private void DrawTabBasic(ChaControl male, MonoBehaviour bp, bool bpEnabled, int curTargetMode)
-        {
-            // Card 1: Alignment & Target Mode
-            GUILayout.BeginVertical(ModernUiStyle.CardStyle);
-            GUILayout.Label("物理对齐与目标部位", ModernUiStyle.SectionTitle);
-            if (bp == null)
-            {
-                // First-class support for Female characters wearing external penis props (Futa / Strap-on)!
-                GUILayout.Label("女角色外挂阳具 / 扶她直驱模式（无需男角色）", ModernUiStyle.LabelMain);
-                var propList = ToyEngine.ListScenePropCandidates(false);
-                if (ToyEngine.BoundPropItem != null)
-                {
-                    string artTag = ToyEngine.HasArticulatedShaft ? $" · [{ToyEngine.BoundPropBoneCount}节软骨 C1 曲线]" : " · [刚体模式]";
-                    GUILayout.BeginHorizontal();
-                    GUILayout.Label($"已绑定：{ToyEngine.BoundPropName}{artTag} → 受方：{ToyEngine.BoundPropTargetName}", ModernUiStyle.LabelSub);
-                    GUILayout.FlexibleSpace();
-                    if (GUILayout.Button("解绑", ModernUiStyle.BtnDefault, GUILayout.Width(48f), GUILayout.Height(20f)))
-                    { ToyEngine.UnbindProp(); ShowToast("已解绑外挂阳具并恢复原姿"); }
-                    GUILayout.EndHorizontal();
+        private static string CharacterName(ChaControl ch) => ch == null ? "场景道具" : (ch.fileParam?.fullname ?? ch.name).Trim();
 
-                    GUILayout.Space(4f);
-                    DrawExternalPropCurveControls();
-                }
-                else if (propList.Count > 0)
-                {
-                    GUILayout.Label("检测到场景里已有外挂阳具，点一下直接绑定启用插入与缩裹物理：", ModernUiStyle.LabelSub);
-                    int lim = Mathf.Min(propList.Count, 6);
-                    for (int i = 0; i < lim; i++)
-                    {
-                        var it = propList[i];
-                        var ow = ExternalPropAndToyEngine.GetPropOwnerChara(it);
-                        string owTxt = ow != null ? $"[{ow.fileParam?.fullname?.Trim() ?? ow.name}] " : "";
-                        string nm = it.treeNodeObject?.textName ?? $"道具#{i + 1}";
-                        if (GUILayout.Button($"▶ 绑定外挂：{owTxt}{nm}", ModernUiStyle.BtnActive, GUILayout.Height(26f)))
-                        {
-                            ToyEngine.PreferredTargetFemale = _preferredFemale;
-                            ShowToast(ToyEngine.BindSpecificItem(it, TightWrapRadiusMm.Value));
-                        }
-                    }
-                }
-                else
-                {
-                    GUILayout.Label("请添加男角色，或按 Ctrl+Shift+P 打开「★ 阳具衣橱」给女角色装备一根外挂阳具后再绑定。", ModernUiStyle.LabelSub);
-                }
+        private void DrawCharacters(List<ChaControl> characters, ChaControl selected, Action<ChaControl> choose)
+        {
+            for (int i = 0; i < characters.Count; i++)
+            {
+                if (i % 2 == 0) GUILayout.BeginHorizontal();
+                var ch = characters[i];
+                if (ch != null && DrawCharaSwatchButton(ch, CharacterName(ch), ch == selected, 26f)) choose(ch);
+                if (i % 2 == 1 || i == characters.Count - 1) GUILayout.EndHorizontal();
             }
+        }
+
+        private void DrawReceiver(bool native, MonoBehaviour bp)
+        {
+            var preferred = native ? _preferredFemale : ToyEngine.PreferredTargetFemale;
+            GUILayout.BeginHorizontal();
+            string name = preferred != null ? CharacterName(preferred) : native ? "自动" : ToyEngine.BoundPropTargetName;
+            GUILayout.Label("受方　" + name, ModernUiStyle.SectionTitle);
+            if (GUILayout.Button("自动选择", preferred == null ? ModernUiStyle.BtnActive : ModernUiStyle.BtnDefault, GUILayout.Width(96f)))
+            {
+                if (native) { _preferredFemale = null; ForceReTarget(bp); }
+                else ToyEngine.SetBoundPropTargetFemale(null);
+            }
+            GUILayout.EndHorizontal();
+            DrawCharacters(_femaleList, preferred, ch =>
+            {
+                if (native) { _preferredFemale = ch; ForceReTarget(bp); }
+                else ToyEngine.SetBoundPropTargetFemale(ch);
+            });
+        }
+
+        private void DrawNative(MonoBehaviour bp)
+        {
+            bool show = ModernUiStyle.DrawToggleSwitch("显示 Studio 左侧 BP 控件", null, !DetachFromLeftPanel.Value);
+            if (show == DetachFromLeftPanel.Value)
+            {
+                DetachFromLeftPanel.Value = !show;
+                SetNativeLeftPanelVisible(show);
+            }
+            if (bp == null) GUILayout.Label("未找到原生 BP 控制器。穿戴道具请用「道具对齐」。", ModernUiStyle.LabelSub);
             else
             {
+                DrawReceiver(true, bp);
+                bool bpEnabled = bp.enabled;
+                int curTargetMode = Convert.ToInt32(_piDanAutoTarget?.GetValue(bp, null) ?? 0);
                 bool nextEn = ModernUiStyle.DrawToggleSwitch("启用智能对齐与真实插入", "自动释放阳具 FK 并贴合进入女角色目标部位。", bpEnabled);
                 if (nextEn != bpEnabled)
                 {
@@ -977,9 +899,57 @@ namespace BetterPenetrationPro
                 }
                 GUILayout.EndHorizontal();
             }
-            GUILayout.EndVertical();
+            if (bp != null)
+            {
+                if (GUILayout.Button(_expandNativeBp ? "收起原生手调" : "原生手调 · 碰撞、挤压与推拉", ModernUiStyle.BtnDefault, GUILayout.Height(28f)))
+                    _expandNativeBp = !_expandNativeBp;
+                if (_expandNativeBp)
+                {
+                    float radSc = (float)(_piRadiusScale?.GetValue(bp, null) ?? 1.0f);
+                    float nRadSc = ModernUiStyle.DrawModernSlider("碰撞体半径倍率 (Collider Radius)", "原版左侧栏参数，推荐 0.8~1.1x。", radSc, 0.5f, 1.5f, $"{radSc:F2}x", 1.0f);
+                    if (Mathf.Abs(nRadSc - radSc) > 0.005f) _piRadiusScale?.SetValue(bp, nRadSc, null);
 
-            // Card 2: Core 4 Suction & Wrap Sliders (Super Clean!)
+                    float ls = (float)(_piLengthScale?.GetValue(bp, null) ?? 1.0f);
+                    float nLs = ModernUiStyle.DrawModernSlider("碰撞体长度倍率 (Collider Length)", null, ls, 0.5f, 1.5f, $"{ls:F2}x", 1.0f);
+                    if (Mathf.Abs(nLs - ls) > 0.005f) _piLengthScale?.SetValue(bp, nLs, null);
+
+                    float lenSq = (float)(_piLengthSquish?.GetValue(bp, null) ?? 0.28f);
+                    float nLenSq = ModernUiStyle.DrawModernSlider("顶到底弹性压缩 (Length Squish)", null, lenSq, 0f, 1.0f, $"{Mathf.RoundToInt(lenSq * 100)}%", 0.28f);
+                    if (Mathf.Abs(nLenSq - lenSq) > 0.005f) _piLengthSquish?.SetValue(bp, nLenSq, null);
+
+                    float gSq = (float)(_piGirthSquish?.GetValue(bp, null) ?? 0.22f);
+                    float nGSq = ModernUiStyle.DrawModernSlider("受压膨胀增粗 (Girth Squish)", null, gSq, 0f, 2.0f, $"{Mathf.RoundToInt(gSq * 100)}%", 0.22f);
+                    if (Mathf.Abs(nGSq - gSq) > 0.005f) _piGirthSquish?.SetValue(bp, nGSq, null);
+
+                    float thr = (float)(_piSquishThreshold?.GetValue(bp, null) ?? 0.25f);
+                    float nThr = ModernUiStyle.DrawModernSlider("起压深度阈值 (Squish Threshold)", null, thr, 0f, 1.0f, $"{Mathf.RoundToInt(thr * 100)}%", 0.25f);
+                    if (Mathf.Abs(nThr - thr) > 0.005f) _piSquishThreshold?.SetValue(bp, nThr, null);
+
+                    float maxPush = (float)(_piMaxPush?.GetValue(bp, null) ?? 0.012f);
+                    float nMaxPush = ModernUiStyle.DrawModernSlider("肉壁最大顶入位移 (Max Push)", "原版左侧栏参数（0~0.30），过大易穿模。", maxPush, 0f, 0.30f, $"{maxPush:F3}", 0.012f);
+                    if (Mathf.Abs(nMaxPush - maxPush) > 0.0005f) _piMaxPush?.SetValue(bp, nMaxPush, null);
+
+                    float maxPull = (float)(_piMaxPull?.GetValue(bp, null) ?? 0.012f);
+                    float nMaxPull = ModernUiStyle.DrawModernSlider("肉壁最大拔出拉扯 (Max Pull)", "原版左侧栏参数（0~0.30）。", maxPull, 0f, 0.30f, $"{maxPull:F3}", 0.012f);
+                    if (Mathf.Abs(nMaxPull - maxPull) > 0.0005f) _piMaxPull?.SetValue(bp, nMaxPull, null);
+
+                    float pullRate = (float)(_piPullRate?.GetValue(bp, null) ?? 18.0f);
+                    float nPullRate = ModernUiStyle.DrawModernSlider("拉扯响应速率 (Pull Rate)", null, pullRate, 0f, 50f, $"{pullRate:F1}", 18.0f);
+                    if (Mathf.Abs(nPullRate - pullRate) > 0.1f) _piPullRate?.SetValue(bp, nPullRate, null);
+
+                    float retRate = (float)(_piReturnRate?.GetValue(bp, null) ?? 0.30f);
+                    float nRetRate = ModernUiStyle.DrawModernSlider("原版回弹速率 (Return Rate)", null, retRate, 0f, 1.0f, $"{retRate:F2}", 0.30f);
+                    if (Mathf.Abs(nRetRate - retRate) > 0.005f) _piReturnRate?.SetValue(bp, nRetRate, null);
+                }
+            }
+            DrawPhysics();
+        }
+
+        private void DrawPhysics()
+        {
+            if (GUILayout.Button(_showPhysics ? "收起随动设置" : "随动设置 · 紧度、拉扯与回弹", ModernUiStyle.BtnDefault, GUILayout.Height(28f)))
+                _showPhysics = !_showPhysics;
+            if (!_showPhysics) return;
             GUILayout.BeginVertical(ModernUiStyle.CardStyle);
             GUILayout.Label("核心缩裹与吸吮手感", ModernUiStyle.SectionTitle);
             EnableSuctionEngine.Value = ModernUiStyle.DrawToggleSwitch("启用真实缩裹吸吮物理", "实时驱动入口翻卷、拔出吸住拉扯与回弹。", EnableSuctionEngine.Value);
@@ -994,7 +964,7 @@ namespace BetterPenetrationPro
             GUILayout.EndVertical();
 
             // Collapsible Drawer: Advanced & Squish (Keeps Tab 1 ultra-clean!)
-            if (GUILayout.Button(_expandAdvanced ? "▾ 收起进阶手感与挤压微调" : "▸ 展开进阶手感与挤压微调（花瓣 / 脉冲 / 小腹 / 挤压）", ModernUiStyle.BtnDefault, GUILayout.Height(26f)))
+            if (GUILayout.Button(_expandAdvanced ? "收起进阶" : "进阶 · 描边、脉冲与腹部", ModernUiStyle.BtnDefault, GUILayout.Height(26f)))
                 _expandAdvanced = !_expandAdvanced;
 
             if (_expandAdvanced)
@@ -1014,53 +984,6 @@ namespace BetterPenetrationPro
                 ClenchSpeed.Value = ModernUiStyle.DrawModernSlider("脉冲收紧节奏", null, ClenchSpeed.Value, 0.3f, 4.0f, $"{ClenchSpeed.Value:F2} Hz", 1.35f);
                 BellyBulgeStrength.Value = ModernUiStyle.DrawModernSlider("深插小腹顶起幅度", null, BellyBulgeStrength.Value, 0f, 1.5f, $"{Mathf.RoundToInt(BellyBulgeStrength.Value * 100)}%", 0.75f);
 
-                if (bp != null)
-                {
-                    GUILayout.Space(6f);
-                    if (GUILayout.Button(_expandNativeBp ? "▾ 收起原版 Studio 左侧 BP 全部底层参数（9 项零阉割）" : "▸ 展开原版 Studio 左侧 BP 全部底层参数（碰撞缩放 / 挤压 / 推拉速率）", ModernUiStyle.BtnDefault, GUILayout.Height(24f)))
-                        _expandNativeBp = !_expandNativeBp;
-                    if (_expandNativeBp)
-                    {
-                        GUILayout.Space(4f);
-                        GUILayout.Label("原版左侧 BP 完整手动微调（与 Studio 原生栏 100% 同步）", ModernUiStyle.SectionTitle);
-
-                        float radSc = (float)(_piRadiusScale?.GetValue(bp, null) ?? 1.0f);
-                        float nRadSc = ModernUiStyle.DrawModernSlider("碰撞体半径倍率 (Collider Radius)", "原版左侧栏参数，推荐 0.8~1.1x。", radSc, 0.5f, 1.5f, $"{radSc:F2}x", 1.0f);
-                        if (Mathf.Abs(nRadSc - radSc) > 0.005f) _piRadiusScale?.SetValue(bp, nRadSc, null);
-
-                        float ls = (float)(_piLengthScale?.GetValue(bp, null) ?? 1.0f);
-                        float nLs = ModernUiStyle.DrawModernSlider("碰撞体长度倍率 (Collider Length)", null, ls, 0.5f, 1.5f, $"{ls:F2}x", 1.0f);
-                        if (Mathf.Abs(nLs - ls) > 0.005f) _piLengthScale?.SetValue(bp, nLs, null);
-
-                        float lenSq = (float)(_piLengthSquish?.GetValue(bp, null) ?? 0.28f);
-                        float nLenSq = ModernUiStyle.DrawModernSlider("顶到底弹性压缩 (Length Squish)", null, lenSq, 0f, 1.0f, $"{Mathf.RoundToInt(lenSq * 100)}%", 0.28f);
-                        if (Mathf.Abs(nLenSq - lenSq) > 0.005f) _piLengthSquish?.SetValue(bp, nLenSq, null);
-
-                        float gSq = (float)(_piGirthSquish?.GetValue(bp, null) ?? 0.22f);
-                        float nGSq = ModernUiStyle.DrawModernSlider("受压膨胀增粗 (Girth Squish)", null, gSq, 0f, 2.0f, $"{Mathf.RoundToInt(gSq * 100)}%", 0.22f);
-                        if (Mathf.Abs(nGSq - gSq) > 0.005f) _piGirthSquish?.SetValue(bp, nGSq, null);
-
-                        float thr = (float)(_piSquishThreshold?.GetValue(bp, null) ?? 0.25f);
-                        float nThr = ModernUiStyle.DrawModernSlider("起压深度阈值 (Squish Threshold)", null, thr, 0f, 1.0f, $"{Mathf.RoundToInt(thr * 100)}%", 0.25f);
-                        if (Mathf.Abs(nThr - thr) > 0.005f) _piSquishThreshold?.SetValue(bp, nThr, null);
-
-                        float maxPush = (float)(_piMaxPush?.GetValue(bp, null) ?? 0.012f);
-                        float nMaxPush = ModernUiStyle.DrawModernSlider("肉壁最大顶入位移 (Max Push)", "原版左侧栏参数（0~0.30），过大易穿模。", maxPush, 0f, 0.30f, $"{maxPush:F3}", 0.012f);
-                        if (Mathf.Abs(nMaxPush - maxPush) > 0.0005f) _piMaxPush?.SetValue(bp, nMaxPush, null);
-
-                        float maxPull = (float)(_piMaxPull?.GetValue(bp, null) ?? 0.012f);
-                        float nMaxPull = ModernUiStyle.DrawModernSlider("肉壁最大拔出拉扯 (Max Pull)", "原版左侧栏参数（0~0.30）。", maxPull, 0f, 0.30f, $"{maxPull:F3}", 0.012f);
-                        if (Mathf.Abs(nMaxPull - maxPull) > 0.0005f) _piMaxPull?.SetValue(bp, nMaxPull, null);
-
-                        float pullRate = (float)(_piPullRate?.GetValue(bp, null) ?? 18.0f);
-                        float nPullRate = ModernUiStyle.DrawModernSlider("拉扯响应速率 (Pull Rate)", null, pullRate, 0f, 50f, $"{pullRate:F1}", 18.0f);
-                        if (Mathf.Abs(nPullRate - pullRate) > 0.1f) _piPullRate?.SetValue(bp, nPullRate, null);
-
-                        float retRate = (float)(_piReturnRate?.GetValue(bp, null) ?? 0.30f);
-                        float nRetRate = ModernUiStyle.DrawModernSlider("原版回弹速率 (Return Rate)", null, retRate, 0f, 1.0f, $"{retRate:F2}", 0.30f);
-                        if (Mathf.Abs(nRetRate - retRate) > 0.005f) _piReturnRate?.SetValue(bp, nRetRate, null);
-                    }
-                }
                 GUILayout.EndVertical();
             }
         }
@@ -1071,13 +994,11 @@ namespace BetterPenetrationPro
             GUILayout.BeginHorizontal();
             if (GUILayout.Button("避孕套仿真", _extSubTab == 0 ? ModernUiStyle.BtnActive : ModernUiStyle.BtnDefault, GUILayout.Height(26f))) _extSubTab = 0;
             if (GUILayout.Button("飞机杯仿真", _extSubTab == 1 ? ModernUiStyle.BtnActive : ModernUiStyle.BtnDefault, GUILayout.Height(26f))) _extSubTab = 1;
-            if (GUILayout.Button("外挂道具弯曲联动", _extSubTab == 2 ? ModernUiStyle.BtnActive : ModernUiStyle.BtnDefault, GUILayout.Height(26f))) _extSubTab = 2;
             GUILayout.EndHorizontal();
             GUILayout.Space(4f);
 
             if (_extSubTab == 0) DrawExtCondom(male);
             else if (_extSubTab == 1) DrawExtOnahole(male);
-            else DrawExtProps(male);
         }
 
         private void DrawExtCondom(ChaControl male)
@@ -1199,65 +1120,70 @@ namespace BetterPenetrationPro
             DrawSceneItemPickerCard("或从场景已有道具里点选作为杯体：", item => ShowToast(ToyEngine.StartOnaholeOnItem(male, item)), null);
         }
 
-        private void DrawExternalPropCurveControls()
+        private void DrawPropAlignment(ChaControl male)
         {
-            ToyEngine.AutoAimBoundProp = ModernUiStyle.DrawToggleSwitch(
-                "启用 C1 贝塞尔弯曲瞄准与同轴插入",
-                "多节软骨自动同轴对齐入口并沿体内通道平滑深入（自动防 Studio FK 覆盖）。",
-                ToyEngine.AutoAimBoundProp);
-
-            bool nextSelf = ModernUiStyle.DrawToggleSwitch(
-                "允许对准自身（自交 U 弯特技）",
-                "默认关闭只锁搭档；开启后可把受方选为佩戴者本人，自动生成顺滑 U 形水滴弯入自身。",
-                ToyEngine.AllowSelfTarget);
-            if (nextSelf != ToyEngine.AllowSelfTarget)
-            {
-                ToyEngine.SetAllowSelfTarget(nextSelf);
-                ShowToast(nextSelf ? "已开启自交 U 弯特技（受方可选自己）" : "已切回常规搭档模式（自动排除自身）");
-            }
-
-            GUILayout.Space(4f);
+            var owner = ToyEngine.BoundPropOwner;
+            bool bound = ToyEngine.BoundPropItem != null;
             GUILayout.BeginHorizontal();
-            string[] labels = { "关闭", "阴道", "后庭", "口腔" };
-            for (int m = 0; m < 4; m++)
+            GUILayout.Label(bound ? "佩戴者　" + CharacterName(owner) : "选择佩戴者和道具", ModernUiStyle.SectionTitle);
+            GUILayout.FlexibleSpace();
+            if (GUILayout.Button("打开衣橱", ModernUiStyle.BtnDefault, GUILayout.Width(90f), GUILayout.Height(26f)))
+                OpenWardrobeProPanel(owner ?? male ?? _femaleList.FirstOrDefault());
+            GUILayout.EndHorizontal();
+            if (bound)
             {
-                if (GUILayout.Button(labels[m], ToyEngine.BoundPropTargetMode == m ? ModernUiStyle.BtnActive : ModernUiStyle.BtnDefault, GUILayout.Height(26f)))
+                GUILayout.BeginHorizontal();
+                GUILayout.Label(ToyEngine.BoundPropName, ModernUiStyle.LabelMain);
+                if (GUILayout.Button(_showItems ? "收起列表" : "换道具", ModernUiStyle.BtnDefault, GUILayout.Width(80f))) _showItems = !_showItems;
+                if (GUILayout.Button("解绑", ModernUiStyle.BtnDefault, GUILayout.Width(54f))) ToyEngine.UnbindProp();
+                GUILayout.EndHorizontal();
+            }
+            if (!bound || _showItems)
+            {
+                if (GUILayout.Button("绑定 Studio 选中的道具", ModernUiStyle.BtnDefault, GUILayout.Height(28f)))
                 {
-                    ToyEngine.BoundPropTargetMode = m;
-                    ShowToast($"外挂目标部位已切为：{labels[m]}");
+                    OCIItem selected = null;
+                    var nodes = Studio.Studio.Instance?.treeNodeCtrl?.selectNodes;
+                    if (nodes != null)
+                        foreach (var node in nodes)
+                            if (Studio.Studio.Instance.dicInfo.TryGetValue(node, out var info) && info is OCIItem item) { selected = item; break; }
+                    if (selected == null) ShowToast("请在工作区选中道具，或从下方列表选择");
+                    else OpenAndBindProp(selected);
+                }
+                DrawSceneItemPickerCard("场景道具", OpenAndBindProp, ToyEngine.BoundPropItem);
+            }
+            if (ToyEngine.BoundPropItem == null) return;
+            GUILayout.Space(6f);
+            DrawReceiver(false, null);
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("部位", ModernUiStyle.LabelMain, GUILayout.Width(50f));
+            bool on = ToyEngine.BoundPropTargetMode > 0;
+            if (on) _lastSpot = ToyEngine.BoundPropTargetMode;
+            for (int i = 1; i < Spots.Length; i++)
+            {
+                if (GUILayout.Button(Spots[i], _lastSpot == i ? ModernUiStyle.BtnActive : ModernUiStyle.BtnDefault, GUILayout.Height(28f)))
+                {
+                    _lastSpot = i;
+                    if (on) ToyEngine.BoundPropTargetMode = i;
                 }
             }
             GUILayout.EndHorizontal();
-
-            if (ToyEngine.HasArticulatedShaft && ToyEngine.AutoAimBoundProp && ToyEngine.BoundPropTargetMode > 0)
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button(on ? "联动已开 · 关闭" : "开启联动", on ? ModernUiStyle.BtnActive : ModernUiStyle.BtnDefault, GUILayout.Height(30f)))
+                ToyEngine.BoundPropTargetMode = on ? 0 : _lastSpot;
+            if (GUILayout.Button(ToyEngine.ShowAimGizmo ? "3D 引导线 · 开" : "3D 引导线 · 关", ToyEngine.ShowAimGizmo ? ModernUiStyle.BtnActive : ModernUiStyle.BtnDefault, GUILayout.Height(30f)))
+                ToyEngine.ShowAimGizmo = !ToyEngine.ShowAimGizmo;
+            GUILayout.EndHorizontal();
+            string state = ToyEngine.BoundPropModeTag;
+            if (on && ToyEngine.HasTarget)
+                state += $"   距入口 {ToyEngine.BoundPropDistCm:F1} cm   估算深度 {ToyEngine.BoundPropDepthCm:F1} cm";
+            GUILayout.Label(state, ModernUiStyle.LabelSub);
+            if (on && ToyEngine.ShowAimGizmo) GUILayout.Label("绿点为起点，粉点为入口，青线为骨链或刚体瞄准线", ModernUiStyle.LabelSub);
+            if (GUILayout.Button(_expandRootTune ? "收起微调" : "微调 · 入口位置与道具角度", ModernUiStyle.BtnDefault, GUILayout.Height(28f)))
+                _expandRootTune = !_expandRootTune;
+            if (_expandRootTune)
             {
-                GUILayout.Space(4f);
-                ToyEngine.EnableInternalSquish = ModernUiStyle.DrawToggleSwitch(
-                    "防穿背/防穿腰躯干包络保护（推荐常开）",
-                    "自动沿受方真实脊柱曲线导向，超长阳具在体内弹性压缩，杜绝捅穿后背、侧腰或后脑勺。",
-                    ToyEngine.EnableInternalSquish);
-                if (ToyEngine.EnableInternalSquish)
-                {
-                    ToyEngine.PropMaxDepthRatio = ModernUiStyle.DrawModernSlider(
-                        "最大体内安全深度上限", "基于骨盆→腰腹中心（waist02→腰中点）自动换算，默认 78%（约12.5cm）杜绝穿出细腰。",
-                        ToyEngine.PropMaxDepthRatio, 0.40f, 1.00f, $"{Mathf.RoundToInt(ToyEngine.PropMaxDepthRatio * 100)}%", 0.78f);
-                }
-                ToyEngine.PropBendSmoothness = ModernUiStyle.DrawModernSlider(
-                    "弯曲弧度柔和度", "0% 偏直插，65% 自然生理弧度，100% 大弧度绕弯。",
-                    ToyEngine.PropBendSmoothness, 0.0f, 1.0f, $"{Mathf.RoundToInt(ToyEngine.PropBendSmoothness * 100)}%", 0.65f);
-
-                ToyEngine.ShowAimGizmo = ModernUiStyle.DrawToggleSwitch(
-                    "显示 3D 瞄准引导线与目标球（调姿辅助）",
-                    "绿球=外挂根部 · 青线=弯曲轨迹 · 粉球=锁定的受方真实入口（不进场景保存，拍照时关闭即可）。",
-                    ToyEngine.ShowAimGizmo);
-
-                GUILayout.Space(3f);
-                if (GUILayout.Button(_expandRootTune ? "▾ 收起外挂手动精调（入口三轴 X/Y/Z + 根部位置/角度）" : "▸ 展开外挂手动精调（入口三轴微调 + 根部位置/旋转）", ModernUiStyle.BtnDefault, GUILayout.Height(24f)))
-                    _expandRootTune = !_expandRootTune;
-
-                if (_expandRootTune)
-                {
-                    ToyEngine.PropEntryOffsetYCm = ModernUiStyle.DrawModernSlider("入口上下微调 (Y)", null, ToyEngine.PropEntryOffsetYCm, -6.0f, 6.0f, $"{ToyEngine.PropEntryOffsetYCm:+0.0;-0.0;0.0} cm", 0.0f);
+                ToyEngine.PropEntryOffsetYCm = ModernUiStyle.DrawModernSlider("入口上下微调 (Y)", null, ToyEngine.PropEntryOffsetYCm, -6.0f, 6.0f, $"{ToyEngine.PropEntryOffsetYCm:+0.0;-0.0;0.0} cm", 0.0f);
                     ToyEngine.PropEntryOffsetZCm = ModernUiStyle.DrawModernSlider("入口前后微调 (Z)", null, ToyEngine.PropEntryOffsetZCm, -6.0f, 6.0f, $"{ToyEngine.PropEntryOffsetZCm:+0.0;-0.0;0.0} cm", 0.0f);
                     ToyEngine.PropEntryOffsetXCm = ModernUiStyle.DrawModernSlider("入口左右微调 (X)", null, ToyEngine.PropEntryOffsetXCm, -6.0f, 6.0f, $"{ToyEngine.PropEntryOffsetXCm:+0.0;-0.0;0.0} cm", 0.0f);
 
@@ -1265,7 +1191,7 @@ namespace BetterPenetrationPro
                     if (ca != null)
                     {
                         GUILayout.Space(4f);
-                        GUILayout.Label("外挂道具根部快捷微调（直通 Studio 坐标，无需切左下角）", ModernUiStyle.LabelSub);
+                        GUILayout.Label("根部 · Studio 坐标", ModernUiStyle.LabelSub);
                         Vector3 p = ca.pos;
                         float px = ModernUiStyle.DrawModernSlider("根部左右 (Pos X)", null, p.x, -0.35f, 0.35f, $"{p.x * 100f:+0.0;-0.0;0.0} cm", 0f);
                         float py = ModernUiStyle.DrawModernSlider("根部上下 (Pos Y)", null, p.y, -0.35f, 0.35f, $"{p.y * 100f:+0.0;-0.0;0.0} cm", 0f);
@@ -1280,62 +1206,29 @@ namespace BetterPenetrationPro
                         if (Mathf.Abs(rx - r.x) > 0.2f || Mathf.Abs(ry - r.y) > 0.2f || Mathf.Abs(rz - r.z) > 0.2f)
                             ca.rot = new Vector3(rx, ry, rz);
                     }
-                }
-
-                if (ToyEngine.AllowSelfTarget)
-                {
-                    ToyEngine.PropSelfLoopRadiusCm = ModernUiStyle.DrawModernSlider(
-                        "自交 U 弯弧度半径", "越小深入越深，越大向前绕出耻骨的弧度越宽松。",
-                        ToyEngine.PropSelfLoopRadiusCm, 4.0f, 16.0f, $"{ToyEngine.PropSelfLoopRadiusCm:F1} cm", 7.5f);
-                }
-                GUILayout.Label(
-                    $"曲线诊断：{ToyEngine.BoundPropBoneCount} 节软骨 · 有效总长 {ToyEngine.BoundPropTotalLenCm:F1}cm · 距入口 {ToyEngine.BoundPropDistCm:F1}cm · 体内倍率 {Mathf.RoundToInt(ToyEngine.BoundPropSquishPct)}% · {ToyEngine.BoundPropModeTag}",
-                    ModernUiStyle.LabelSub);
             }
+            if (GUILayout.Button(_expandAdvancedProp ? "收起高级设置" : "高级设置 · 手动摆放、弯曲与深度", ModernUiStyle.BtnDefault, GUILayout.Height(28f)))
+                _expandAdvancedProp = !_expandAdvancedProp;
+            if (_expandAdvancedProp)
+            {
+                ToyEngine.AutoAimBoundProp = ModernUiStyle.DrawToggleSwitch("自动对齐", "关闭后可用 Studio 手动摆放，保留联动。", ToyEngine.AutoAimBoundProp);
+                ToyEngine.SetAllowSelfTarget(ModernUiStyle.DrawToggleSwitch("允许选择佩戴者本人", null, ToyEngine.AllowSelfTarget));
+                if (ToyEngine.HasArticulatedShaft)
+                {
+                    ToyEngine.EnableInternalSquish = ModernUiStyle.DrawToggleSwitch("超长时自动压缩", null, ToyEngine.EnableInternalSquish);
+                    if (ToyEngine.EnableInternalSquish)
+                        ToyEngine.PropMaxDepthRatio = ModernUiStyle.DrawModernSlider("深度上限", "按受方骨骼间距估算，默认 78%。", ToyEngine.PropMaxDepthRatio, 0.4f, 1f, $"{ToyEngine.PropMaxDepthRatio:P0}", 0.78f);
+                    ToyEngine.PropBendSmoothness = ModernUiStyle.DrawModernSlider("弯曲幅度", "向左更直，默认 65%。", ToyEngine.PropBendSmoothness, 0f, 1f, $"{ToyEngine.PropBendSmoothness:P0}", 0.65f);
+                    if (ToyEngine.AllowSelfTarget)
+                        ToyEngine.PropSelfLoopRadiusCm = ModernUiStyle.DrawModernSlider("自身弯曲半径", null, ToyEngine.PropSelfLoopRadiusCm, 4f, 16f, $"{ToyEngine.PropSelfLoopRadiusCm:F1} cm", 7.5f);
+                }
+            }
+            DrawPhysics();
+            if (GUILayout.Button(_showDiagnostics ? "收起诊断" : "对齐诊断", ModernUiStyle.BtnDefault, GUILayout.Height(26f))) _showDiagnostics = !_showDiagnostics;
+            if (_showDiagnostics) GUILayout.Label(ToyEngine.Diagnostics, ModernUiStyle.LabelSub);
         }
 
-        private void DrawExtProps(ChaControl male)
-        {
-            GUILayout.BeginVertical(ModernUiStyle.CardStyle);
-            GUILayout.Label("外挂阳具多节软骨 C1 弯曲插入联动", ModernUiStyle.SectionTitle);
-            GUILayout.Label("提示：阳具穿戴替换、分类翻页、三轴尺寸/材质预设与防泥鳅微调，请使用独立插件「★ 阳具衣橱 Pro」（快捷键 Ctrl+Shift+P 或右下角按钮）。本页负责把场景里的外挂道具接入真弯曲插入与肉壁缩裹。", ModernUiStyle.LabelSub);
-
-            string artTag = ToyEngine.HasArticulatedShaft ? $" · [{ToyEngine.BoundPropBoneCount} 节软骨 C1 曲线]" : "";
-            GUILayout.Space(4f);
-            GUILayout.BeginHorizontal();
-            GUILayout.Label($"当前联动道具：{ToyEngine.BoundPropName}{artTag}", ModernUiStyle.LabelMain);
-            GUILayout.FlexibleSpace();
-            if (ToyEngine.BoundPropItem != null && GUILayout.Button("解绑", ModernUiStyle.BtnActive, GUILayout.Width(48f), GUILayout.Height(22f)))
-            { ToyEngine.UnbindProp(); ShowToast("已解绑外挂道具并恢复原姿"); }
-            GUILayout.EndHorizontal();
-
-            GUILayout.Space(4f);
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button("绑定 Studio 当前选中的外挂道具", ModernUiStyle.BtnActive, GUILayout.Height(26f)))
-            {
-                OCIItem sel = null;
-                var nodes = Studio.Studio.Instance?.treeNodeCtrl?.selectNodes;
-                if (nodes != null)
-                {
-                    foreach (var n in nodes)
-                        if (Studio.Studio.Instance.dicInfo.TryGetValue(n, out var info) && info is OCIItem it) { sel = it; break; }
-                }
-                if (sel != null) ToyEngine.PreferredTargetFemale = _preferredFemale;
-                ShowToast(sel != null ? ToyEngine.BindSpecificItem(sel, TightWrapRadiusMm.Value) : "请先在右侧工作区选中一个外挂阳具道具");
-            }
-            if (GUILayout.Button("隐藏干扰道具 · 恢复原生 BP", ModernUiStyle.BtnDefault, GUILayout.Height(26f)))
-                CleanupRigidPropAndShowRealPenis(male);
-            GUILayout.EndHorizontal();
-
-            if (ToyEngine.BoundPropItem != null)
-            {
-                GUILayout.Space(4f);
-                DrawExternalPropCurveControls();
-            }
-            GUILayout.EndVertical();
-
-            DrawSceneItemPickerCard("或点击场景已有道具绑定弯曲插入：", item => { ToyEngine.PreferredTargetFemale = _preferredFemale; ShowToast(ToyEngine.BindSpecificItem(item, TightWrapRadiusMm.Value)); }, ToyEngine.BoundPropItem);
-        }
+        private bool _expandAdvancedProp;
 
         private void DrawSceneItemPickerCard(string title, Action<OCIItem> onPick, OCIItem activeItem)
         {
@@ -1347,26 +1240,40 @@ namespace BetterPenetrationPro
                 _showAllSceneItems = !_showAllSceneItems;
             GUILayout.EndHorizontal();
 
+            string query = GUILayout.TextField(_itemQuery, ModernUiStyle.TextFieldStyle, GUILayout.Height(26f));
+            if (query != _itemQuery) { _itemQuery = query; _itemPage = 0; }
             var items = ToyEngine.ListScenePropCandidates(_showAllSceneItems);
+            if (query.Length > 0) items.RemoveAll(it => (it.treeNodeObject.textName ?? "").IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0);
             if (items.Count == 0)
             {
-                GUILayout.Label("当前场景暂无可选道具（可点击上方直接生成，或切「显示全部」）。", ModernUiStyle.LabelSub);
+                GUILayout.Label("未找到道具。清空搜索、显示全部或打开衣橱。", ModernUiStyle.LabelSub);
             }
             else
             {
-                int limit = Mathf.Min(items.Count, 12);
-                for (int i = 0; i < limit; i++)
+                int pages = (items.Count + 11) / 12;
+                _itemPage = Mathf.Clamp(_itemPage, 0, pages - 1);
+                DrawItemPages(pages);
+                int limit = Mathf.Min(items.Count, (_itemPage + 1) * 12);
+                for (int i = _itemPage * 12; i < limit; i++)
                 {
                     var it = items[i];
-                    string name = it.treeNodeObject?.textName ?? $"道具 #{i + 1}";
+                    string name = CharacterName(ExternalPropAndToyEngine.GetPropOwnerChara(it)) + "　" + it.treeNodeObject.textName;
                     bool isSel = (it == activeItem);
                     if (GUILayout.Button((isSel ? "● " : "○ ") + name, isSel ? ModernUiStyle.BtnActive : ModernUiStyle.PresetBtn, GUILayout.Height(24f)))
                         onPick(it);
                 }
-                if (items.Count > limit)
-                    GUILayout.Label($"… 共 {items.Count} 个道具，已显示前 {limit} 个", ModernUiStyle.LabelSub);
+                DrawItemPages(pages);
             }
             GUILayout.EndVertical();
+        }
+        private void DrawItemPages(int pages)
+        {
+            if (pages < 2) return;
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("上一页", ModernUiStyle.BtnDefault)) _itemPage = Mathf.Max(0, _itemPage - 1);
+            GUILayout.Label($"{_itemPage + 1} / {pages}", ModernUiStyle.LabelSub);
+            if (GUILayout.Button("下一页", ModernUiStyle.BtnDefault)) _itemPage = Mathf.Min(pages - 1, _itemPage + 1);
+            GUILayout.EndHorizontal();
         }
 
         // ==================== TAB 3: 预设工坊 (BUILT-IN + CUSTOM + A/B) ====================
@@ -1435,7 +1342,7 @@ namespace BetterPenetrationPro
                     if (GUILayout.Button($"★ {up.Name}  ({up.TightWrapMm:F1}mm · 吸吮 {Mathf.RoundToInt(up.PullOutSuction * 100)}%)", ModernUiStyle.PresetBtn, GUILayout.Height(25f)))
                         ApplyPresetObject(up, male, bp);
                     if (GUILayout.Button("删", ModernUiStyle.BtnDefault, GUILayout.Width(32f), GUILayout.Height(25f)))
-                    { Presets.DeleteUserPreset(i); ShowToast($"已删除预设：{up.Name}"); break; }
+                    { Presets.DeleteUserPreset(i); ShowToast($"已删除预设：{up.Name}"); GUILayout.EndHorizontal(); break; }
                     GUILayout.EndHorizontal();
                 }
             }
@@ -1444,13 +1351,6 @@ namespace BetterPenetrationPro
             // Settings & Reset
             GUILayout.BeginVertical(ModernUiStyle.CardStyle);
             GUILayout.Label("面板设置", ModernUiStyle.SectionTitle);
-            bool hideLeft = ModernUiStyle.DrawToggleSwitch("隐藏 Studio 原生左侧 BP 状态栏", "关闭后立即恢复显示左侧原版 Better Penetration 栏（与本面板底层 100% 互通）。", DetachFromLeftPanel.Value);
-            if (hideLeft != DetachFromLeftPanel.Value)
-            {
-                DetachFromLeftPanel.Value = hideLeft;
-                SetNativeLeftPanelVisible(!hideLeft);
-                ShowToast(hideLeft ? "已隐藏左侧原生 BP 状态栏" : "已恢复显示左侧原生 BP 状态栏");
-            }
             ShowCornerPill.Value = ModernUiStyle.DrawToggleSwitch("收起时显示左上角快捷胶囊", null, ShowCornerPill.Value);
             GUILayout.Space(4f);
             if (GUILayout.Button("一键恢复出厂默认（基础裸装 + 自然推荐）", ModernUiStyle.BtnDefault, GUILayout.Height(26f)))
@@ -1544,13 +1444,13 @@ namespace BetterPenetrationPro
                 if (ti == null) continue;
                 var go = _fiFkTargetGo.GetValue(ti) as GameObject;
                 if (go == null) continue; // skip destroyed Unity GameObjects safely
-                if (eng.IsLockedShaftBone(go.transform)) continue;
-                try { _miFkTargetUpdate.Invoke(ti, null); } catch { }
+                if (eng.IsLockedShaftBone(go.transform)) { eng.RecordFkSkip(); continue; }
+                try { _miFkTargetUpdate.Invoke(ti, null); }
+                catch (Exception ex) { Debug.LogWarning("[BP Pro] FK: " + ex.GetBaseException().Message); return true; }
             }
             return false;
         }
 
-        private static bool SuppressLeftPanelPrefix() => !DetachFromLeftPanel.Value;
         private static bool AdjustPullBonesPrefix(object targetAgent) => targetAgent != null;
         private static void AddDanCollidersPostfix(object __instance) { if (__instance != null && TightWrapRadiusMm != null) ClampDanColliders(__instance, TightWrapRadiusMm.Value * 0.001f); }
         private static void CollisionOptionsCtorPostfix(object __instance) => FixCollisionOptionsInstance(__instance);

@@ -463,6 +463,30 @@ namespace BetterPenetrationPro
             _propTargetFemale != null && _propRestCaptured && _propActiveSolveLastFrame;
 
         private bool _propActiveSolveLastFrame;
+        private bool _rigidDriven;
+        private readonly List<DynamicBone> _shaftDynamics = new List<DynamicBone>();
+        private Vector3[] _writtenPositions, _writtenScales;
+        private Quaternion[] _writtenRotations;
+        private int _solveFrame = -1, _renderFrame = -1, _overwriteCount, _dbReenabled, _fkSkips;
+        private string _lastOverwrite = "暂无";
+        private Vector3 _delta, _rawCanal, _canal, _entry;
+        private float _directionDot, _tipLocalOffset;
+        private Vector3 _tipLocalPoint;
+        private bool _hasMeshTip;
+        private Transform _offsetEntry;
+        private Vector3 _offsetOrigin;
+        private int _attachedMode;
+        private float _retryAt;
+        public bool FkGuardInstalled { get; set; }
+        public void RecordFkSkip() => _fkSkips++;
+        public bool HasTarget => _propTargetFemale != null && _propRestCaptured;
+        public string Diagnostics => !IsActivelyControllingShaft ? BoundPropModeTag :
+            $"{_propShaftBones[0].name} → {_propShaftBones[_propShaftBones.Count - 1].name}   长 {BoundPropTotalLenCm:F1} cm   压缩后 {BoundPropSquishPct:F0}%\n" +
+            $"起点到入口 (cm) {(_delta * 100f).ToString("F2")}   方向点积 {_directionDot:F3}\n" +
+            $"原始方向 {_rawCanal.ToString("F2")}   采用 {_canal.ToString("F2")}\n" +
+            $"末端依据 {(_hasMeshTip ? "蒙皮顶点" : "末节关节估算")}   渲染前检查 {(_renderFrame < 0 ? "待采样" : _renderFrame.ToString())}\n" +
+            $"FK {(FkGuardInstalled ? "保护中" : "未挂接")} · 跳过 {_fkSkips} 次   动态骨暂停 {_pausedPropShaftDbs.Count} 条 · 重启 {_dbReenabled} 次\n" +
+            $"局部姿态被改 {_overwriteCount} 次   最近 {_lastOverwrite}";
         private readonly List<DynamicBone> _pausedPropShaftDbs = new List<DynamicBone>(8);
         private readonly HashSet<Transform> _propShaftBoneSet = new HashSet<Transform>();
 
@@ -490,6 +514,7 @@ namespace BetterPenetrationPro
             catch { }
             return null;
         }
+        public bool OwnsDynamicBone(DynamicBone db) => IsActivelyControllingShaft && _shaftDynamics.Contains(db);
 
         public void SetBoundPropTargetFemale(ChaControl target)
         {
@@ -536,7 +561,6 @@ namespace BetterPenetrationPro
         private ChaControl _propTargetFemale;
         private Transform _propVagRoot, _propAnaRoot, _propOralRoot;
         private Transform _propInnerPelvis, _propWaist02, _propWaistFront, _propWaistBack, _propSpine01, _propInnerHead, _propNeck, _propSpine03;
-        private Vector3 _propVagRestLocal, _propAnaRestLocal, _propOralRestLocal;
         private bool _propRestCaptured;
 
         private static readonly string[] PenisPropHints = { "johnson", "penis", "peen", "dick", "dong", "dildo", "strap", "cock", "futa", "chinko", "阳具", "肉棒" };
@@ -590,25 +614,42 @@ namespace BetterPenetrationPro
         {
             var allTr = root.GetComponentsInChildren<Transform>(true);
 
-            // Fast exact match for Magic Johnson / shaft1..shaftN rigs
-            var exactShaft = new List<Transform>(10);
-            for (int b = 1; b <= 16; b++)
+            // Follow one hierarchy, independent of renderer palette order or duplicate names.
+            var renderers = root.GetComponentsInChildren<SkinnedMeshRenderer>(true);
+            List<Transform> fallback = null;
+            foreach (var first in allTr)
             {
-                var sb = allTr.FirstOrDefault(t => t != null && t.name.Equals($"shaft{b}", StringComparison.OrdinalIgnoreCase));
-                if (sb != null) exactShaft.Add(sb);
-                else if (exactShaft.Count > 0) break;
+                if (!first.name.Equals("shaft1", StringComparison.OrdinalIgnoreCase)) continue;
+                var chain = new List<Transform> { first };
+                for (int index = 2; index <= 16; index++)
+                {
+                    Transform next = null;
+                    foreach (Transform child in chain[chain.Count - 1])
+                        if (child.name.Equals("shaft" + index, StringComparison.OrdinalIgnoreCase)) { next = child; break; }
+                    if (next == null) break;
+                    chain.Add(next);
+                }
+                if (!ValidateParentChildChain(chain)) continue;
+                foreach (var renderer in renderers)
+                {
+                    var palette = renderer.bones;
+                    if (!chain.All(b => Array.IndexOf(palette, b) >= 0)) continue;
+                    var anchor = first.parent;
+                    if (anchor != null && anchor != root && anchor.name.Equals("shaftRoot", StringComparison.OrdinalIgnoreCase)
+                        && Array.IndexOf(palette, anchor) >= 0 && Vector3.Distance(anchor.position, first.position) >= 0.001f)
+                        chain.Insert(0, anchor);
+                    return chain;
+                }
+                if (fallback == null || chain.Count > fallback.Count) fallback = chain;
             }
-            if (exactShaft.Count >= 3 && ValidateParentChildChain(exactShaft))
-                return exactShaft;
+            if (fallback != null) return fallback;
 
             // Collect candidate bones (prefer real skinned bones + FK bones first!)
             var candidateSet = new HashSet<Transform>();
-            foreach (var smr in root.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+            foreach (var smr in renderers)
             {
-                if (smr == null || smr.bones == null) continue;
-                for (int i = 0; i < smr.bones.Length; i++)
+                foreach (var b in smr.bones)
                 {
-                    var b = smr.bones[i];
                     if (b != null && b != root && b.IsChildOf(root) && !IsExcludedShaftBoneName(b.name))
                         candidateSet.Add(b);
                 }
@@ -684,25 +725,20 @@ namespace BetterPenetrationPro
 
         public string BindSpecificItem(OCIItem chosen, float tightWrapRadiusMm)
         {
-            UnbindProp();
             if (chosen == null) return "道具无效";
+            Transform root = chosen.objectItem != null ? chosen.objectItem.transform : chosen.guideObject?.transformTarget;
+            if (root == null) return "道具已移除，请重新选择";
+            if (chosen == BoundPropItem)
+            {
+                AttachPropCollidersToNearestFemale(root.position);
+                return $"已绑定 {BoundPropName}";
+            }
+            UnbindProp();
 
             BoundPropItem = chosen;
             BoundPropFkCtrl = chosen.itemFKCtrl;
             BoundPropName = chosen.treeNodeObject?.textName ?? "未命名道具";
             chosen.treeNodeObject?.SetVisible(true);
-
-            Transform root = chosen.objectItem != null ? chosen.objectItem.transform : chosen.guideObject?.transformTarget;
-            if (root == null) return "道具根节点无效";
-
-            // 1) Universal articulated bone chain discovery FIRST (before pausing DynamicBones!)
-            _propShaftBones.Clear();
-            _propShaftBoneSet.Clear();
-            _propShaftRestLocalRot.Clear();
-            _propShaftRestLocalPos.Clear();
-            _propShaftRestLocalScale.Clear();
-            _propShaftRestLocalDir.Clear();
-            _propShaftRestLocalUp.Clear();
 
             var discovered = DiscoverArticulatedShaftChain(chosen, root);
             if (discovered.Count >= 3)
@@ -714,6 +750,9 @@ namespace BetterPenetrationPro
                 _propJointPosScratch = new PenetrationCurveSolver.Vec3[n];
                 _propWorldRotScratch = new PenetrationCurveSolver.Quat[n];
                 _propDesiredScaleScratch = new float[n];
+                _writtenPositions = new Vector3[n];
+                _writtenRotations = new Quaternion[n];
+                _writtenScales = new Vector3[n];
 
                 for (int i = 0; i < n; i++)
                 {
@@ -731,7 +770,7 @@ namespace BetterPenetrationPro
                     }
                     else
                     {
-                        lDir = _propShaftRestLocalDir[i - 1];
+                        lDir = b.InverseTransformDirection(b.position - _propShaftBones[i - 1].position).normalized;
                     }
                     PenetrationCurveSolver.Vec3 vDir = lDir;
                     PenetrationCurveSolver.Vec3 vUp = PenetrationCurveSolver.OrthogonalizeUp(vDir, new PenetrationCurveSolver.Vec3(0f, 1f, 0f));
@@ -741,27 +780,13 @@ namespace BetterPenetrationPro
                 }
             }
             HasArticulatedShaft = _propShaftBones.Count >= 3;
-
-            // 2) Only pause DynamicBones whose m_Root actually intersects our discovered shaft chain
-            //    (strictly preserving scrotum/testicles AND any unrelated attachment DynamicBones!).
-            if (HasArticulatedShaft && chosen.objectItem != null)
+            if (HasArticulatedShaft)
             {
-                foreach (var db in chosen.objectItem.GetComponentsInChildren<DynamicBone>(true))
+                MeasureSkinTip(root);
+                foreach (var db in root.GetComponentsInChildren<DynamicBone>(true))
                 {
-                    if (db == null || !db.enabled) continue;
-                    Transform dbRoot = db.m_Root != null ? db.m_Root : db.transform;
-                    string rn = dbRoot.name.ToLowerInvariant();
-                    if (rn.Contains("ball") || rn.Contains("testicle") || rn.Contains("scrotum") || rn.Contains("tama")) continue;
-                    bool hitsShaft = false;
-                    for (int bi = 0; bi < _propShaftBones.Count; bi++)
-                    {
-                        var sb = _propShaftBones[bi];
-                        if (sb == dbRoot || sb.IsChildOf(dbRoot) || dbRoot.IsChildOf(sb))
-                        { hitsShaft = true; break; }
-                    }
-                    if (!hitsShaft) continue;
-                    db.enabled = false;
-                    _pausedPropShaftDbs.Add(db);
+                    var dbRoot = db.m_Root != null ? db.m_Root : db.transform;
+                    if (_propShaftBones.Any(b => b == dbRoot || b.IsChildOf(dbRoot))) _shaftDynamics.Add(db);
                 }
             }
 
@@ -782,7 +807,9 @@ namespace BetterPenetrationPro
                     var go = new GameObject($"BPPro_ShaftCol_{idx}");
                     go.transform.SetParent(bone, false);
                     var col = go.AddComponent<DynamicBoneCollider>();
-                    float s = Mathf.Max(0.001f, Mathf.Abs(bone.lossyScale.x));
+                    if (idx == n - 1 && _hasMeshTip)
+                        go.transform.localPosition = _tipLocalPoint;
+                    float s = Mathf.Max(0.001f, Mathf.Abs(bone.lossyScale.z));
                     col.m_Radius = worldR / s;
                     _propColliderHosts.Add(go);
                     _propColliders.Add(col);
@@ -817,16 +844,14 @@ namespace BetterPenetrationPro
                     go.transform.SetParent(root, false);
                     go.transform.localPosition = baseLocal + _propLocalAxis * (lenLocal * (0.25f + 0.22f * i));
                     var col = go.AddComponent<DynamicBoneCollider>();
-                    col.m_Radius = worldR / scaleNorm;
+                    col.m_Radius = worldR / Mathf.Max(0.001f, Mathf.Abs(root.lossyScale.z));
                     _propColliderHosts.Add(go);
                     _propColliders.Add(col);
                 }
             }
 
-            AttachPropCollidersToNearestFemale(root.position);
-            return HasArticulatedShaft
-                ? $"已绑定 [{BoundPropName}]（识别 {_propShaftBones.Count} 节软骨 · C1 贝塞尔曲线 + 防 FK 冲突 + 缩裹吸吮）"
-                : $"已绑定刚体道具 [{BoundPropName}]（4 节点防破面碰撞体 + 缩裹吸吮）";
+            if (BoundPropTargetMode > 0) AttachPropCollidersToNearestFemale(root.position);
+            return $"已绑定 {BoundPropName}";
         }
 
         private static Transform FindBoneByPriority(Transform[] all, params string[] names)
@@ -840,15 +865,21 @@ namespace BetterPenetrationPro
             return null;
         }
 
-        private static Transform FindVaginaEntryBone(ChaControl ch)
+        private Transform FindEntry(ChaControl ch)
         {
-            if (ch == null) return null;
-            return FindBoneByPriority(ch.GetComponentsInChildren<Transform>(true), "cf_J_Vagina_root", "cf_d_kokan", "cf_j_kokan", "a_n_kokan");
+            var bones = ch.GetComponentsInChildren<Transform>(true);
+            if (BoundPropTargetMode == 2) return FindBoneByPriority(bones, "cf_J_Ana_Root", "cf_j_ana", "cf_d_ana");
+            if (BoundPropTargetMode == 3) return FindBoneByPriority(bones, "cf_J_MouthMove", "cf_J_MouthBase_s", "cf_J_MouthLow");
+            return FindBoneByPriority(bones, "cf_J_Vagina_root", "cf_d_kokan", "cf_j_kokan", "a_n_kokan");
         }
 
         private void AttachPropCollidersToNearestFemale(Vector3 propPos)
         {
+            ReleaseDrive();
             DetachPropCollidersFromFemale();
+            _attachedMode = BoundPropTargetMode;
+            _retryAt = Time.unscaledTime + 0.5f;
+            if (_attachedMode <= 0) return;
             IsSelfTargetBlocked = false;
             ChaControl owner = GetPropOwnerChara(BoundPropItem);
             ChaControl best = null;
@@ -860,25 +891,25 @@ namespace BetterPenetrationPro
                 {
                     IsSelfTargetBlocked = true;
                 }
-                else if (FindVaginaEntryBone(PreferredTargetFemale) != null)
+                else if (FindEntry(PreferredTargetFemale) != null)
                 {
                     best = PreferredTargetFemale;
                 }
             }
 
             // 2. Otherwise pick nearest partner female first; only fall back to self if AllowSelfTarget is ON!
-            if (best == null && !IsSelfTargetBlocked)
+            if (PreferredTargetFemale == null && !IsSelfTargetBlocked)
             {
                 float bestD = 12.0f;
                 foreach (var ch in UnityEngine.Object.FindObjectsOfType<ChaControl>())
                 {
                     if (ch == null || ch.sex != 1 || ch == owner) continue;
-                    var vag = FindVaginaEntryBone(ch);
+                    var vag = FindEntry(ch);
                     if (vag == null) continue;
                     float d = Vector3.Distance(propPos, vag.position);
                     if (d < bestD) { bestD = d; best = ch; }
                 }
-                if (best == null && AllowSelfTarget && owner != null && owner.sex == 1 && FindVaginaEntryBone(owner) != null)
+                if (best == null && AllowSelfTarget && owner != null && owner.sex == 1 && FindEntry(owner) != null)
                     best = owner;
             }
 
@@ -897,9 +928,6 @@ namespace BetterPenetrationPro
             _propNeck = FindBoneByPriority(allTr, "cf_j_neck");
             _propSpine03 = FindBoneByPriority(allTr, "cf_j_spine03");
 
-            if (_propVagRoot != null) _propVagRestLocal = _propVagRoot.localPosition;
-            if (_propAnaRoot != null) _propAnaRestLocal = _propAnaRoot.localPosition;
-            if (_propOralRoot != null) _propOralRestLocal = _propOralRoot.localPosition;
             _propRestCaptured = _propVagRoot != null || _propAnaRoot != null || _propOralRoot != null;
 
             foreach (var db in best.GetComponentsInChildren<DynamicBone>(true))
@@ -972,11 +1000,16 @@ namespace BetterPenetrationPro
             if (_gizmoEntryDot != null) _gizmoEntryDot.position = entryPos;
             if (_gizmoLine != null)
             {
-                if (jointCount >= 2 && _propJointPosScratch != null)
+                if (jointCount >= 2)
                 {
                     _gizmoLine.positionCount = jointCount;
                     for (int i = 0; i < jointCount; i++)
-                        _gizmoLine.SetPosition(i, _propJointPosScratch[i]);
+                        _gizmoLine.SetPosition(i, _propShaftBones[i].position);
+                    if (_hasMeshTip)
+                    {
+                        var last = _propShaftBones[jointCount - 1];
+                        _gizmoLine.SetPosition(jointCount - 1, last.TransformPoint(_tipLocalPoint));
+                    }
                 }
                 else
                 {
@@ -987,15 +1020,148 @@ namespace BetterPenetrationPro
             }
         }
 
-        private void RestoreShaftScaleAndPosOnly()
+        private void MeasureSkinTip(Transform root)
+        {
+            int last = _propShaftBones.Count - 1;
+            foreach (var skin in root.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+            {
+                var mesh = skin.sharedMesh;
+                if (mesh == null || !mesh.isReadable) continue;
+                var bones = skin.bones;
+                int index = Array.IndexOf(bones, _propShaftBones[last]);
+                if (index < 0 || Array.IndexOf(bones, _propShaftBones[0]) < 0) continue;
+                var poses = mesh.bindposes;
+                var weights = mesh.boneWeights;
+                if (index >= poses.Length || weights.Length != mesh.vertexCount) continue;
+                var verts = mesh.vertices;
+                float end = float.NegativeInfinity;
+                for (int i = 0; i < weights.Length; i++)
+                {
+                    var w = weights[i];
+                    if (!(w.boneIndex0 == index && w.weight0 > 0f || w.boneIndex1 == index && w.weight1 > 0f ||
+                          w.boneIndex2 == index && w.weight2 > 0f || w.boneIndex3 == index && w.weight3 > 0f)) continue;
+                    Vector3 local = poses[index].MultiplyPoint3x4(verts[i]);
+                    float axial = Vector3.Dot(local, _propShaftRestLocalDir[last]);
+                    if (axial <= end) continue;
+                    end = axial;
+                    _tipLocalPoint = local;
+                }
+                if (float.IsNegativeInfinity(end)) continue;
+                _tipLocalOffset = end;
+                _hasMeshTip = true;
+                return;
+            }
+        }
+
+        private void RestoreShaftRestPose()
         {
             for (int i = 0; i < _propShaftBones.Count; i++)
             {
                 var b = _propShaftBones[i];
                 if (b == null) continue;
-                if (i < _propShaftRestLocalPos.Count) b.localPosition = _propShaftRestLocalPos[i];
-                if (i < _propShaftRestLocalScale.Count) b.localScale = _propShaftRestLocalScale[i];
+                b.localPosition = _propShaftRestLocalPos[i];
+                b.localRotation = _propShaftRestLocalRot[i];
+                b.localScale = _propShaftRestLocalScale[i];
             }
+        }
+
+        private void RestoreEntry()
+        {
+            if (_offsetEntry != null) _offsetEntry.localPosition = _offsetOrigin;
+            _offsetEntry = null;
+            _propAxialOffset = 0f;
+        }
+
+        private void ReleaseDrive()
+        {
+            if (_propActiveSolveLastFrame) RestoreShaftRestPose();
+            if (_rigidDriven && BoundPropItem != null)
+            {
+                var root = BoundPropItem.objectItem != null ? BoundPropItem.objectItem.transform : BoundPropItem.guideObject?.transformTarget;
+                if (root != null) root.localRotation = _propRigidRestLocalRot;
+            }
+            _rigidDriven = _propActiveSolveLastFrame = false;
+            foreach (var db in _pausedPropShaftDbs) if (db != null) db.enabled = true;
+            _pausedPropShaftDbs.Clear();
+            RestoreEntry();
+            if (_gizmoRoot != null) DestroyAimGizmo();
+            BoundPropDistCm = BoundPropDepthCm = BoundPropVelCmS = _propPrevDepth = _propSmoothVel = 0f;
+            BoundPropPhase = "待机";
+            BoundPropSquishPct = 100f;
+            _solveFrame = _renderFrame = -1;
+        }
+
+        private void PauseShaftDynamics()
+        {
+            foreach (var db in _shaftDynamics)
+            {
+                if (db == null || !db.enabled) continue;
+                if (_pausedPropShaftDbs.Contains(db)) _dbReenabled++;
+                else _pausedPropShaftDbs.Add(db);
+                db.enabled = false;
+            }
+        }
+
+        private bool CheckWrittenPose(string phase)
+        {
+            // Local comparisons exclude normal movement of the wearer and mount.
+            for (int i = 0; i < _propShaftBones.Count; i++)
+            {
+                Transform b = _propShaftBones[i];
+                if (b == null) continue;
+                float distance = Vector3.Distance(b.localPosition, _writtenPositions[i]);
+                float angle = Quaternion.Angle(b.localRotation, _writtenRotations[i]);
+                if (distance < 0.0001f && angle < 0.1f && (b.localScale - _writtenScales[i]).sqrMagnitude < 1e-8f) continue;
+                _overwriteCount++;
+                _lastOverwrite = $"{phase} {b.name} Δ{distance * 1000:F2} mm / {angle:F1}° / 缩放差 {(b.localScale - _writtenScales[i]).magnitude:F3}";
+                if (_overwriteCount == 1) Debug.LogWarning("[BP Pro] " + _lastOverwrite);
+                return true;
+            }
+            return false;
+        }
+
+        public void CheckNextFrame()
+        {
+            if (IsActivelyControllingShaft && _solveFrame != Time.frameCount) CheckWrittenPose("下一帧");
+        }
+
+        public void BeforeRender(Camera camera)
+        {
+            if (!IsActivelyControllingShaft || _solveFrame != Time.frameCount) return;
+            if (_propShaftBones.Exists(b => b == null)) { UnbindProp(); return; }
+            _renderFrame = Time.frameCount;
+            bool changed = CheckWrittenPose("渲染前");
+            int last = _propShaftBones.Count - 1;
+            if (changed || (_propShaftBones[0].position - (Vector3)_propJointPosScratch[0]).sqrMagnitude > 1e-8f ||
+                (_propShaftBones[last].position - (Vector3)_propJointPosScratch[last]).sqrMagnitude > 1e-8f)
+            {
+                PauseShaftDynamics();
+                ApplySolvedPose();
+                UpdateAimGizmo(_propShaftBones[0].position, _entry, _propShaftBones.Count);
+            }
+        }
+
+        private void ApplySolvedPose()
+        {
+            for (int i = 0; i < _propShaftBones.Count; i++)
+            {
+                var b = _propShaftBones[i];
+                float previous = i == 0 ? 1f : _propDesiredScaleScratch[i - 1];
+                b.localScale = _propShaftRestLocalScale[i] * (_propDesiredScaleScratch[i] / previous);
+                b.position = _propJointPosScratch[i];
+                // Convert both frame axes through the full parent inverse, including nonuniform scale.
+                Quaternion frame = _propWorldRotScratch[i] * _propShaftInvRestFrames[i].Inverse;
+                Vector3 forward = b.parent.InverseTransformVector(frame * Vector3.forward);
+                Vector3 up = b.parent.InverseTransformVector(frame * Vector3.up);
+                Vector3 axis = Vector3.Scale(_propShaftRestLocalDir[i], b.localScale);
+                Vector3 roll = Vector3.Scale(_propShaftRestLocalUp[i], b.localScale);
+                b.localRotation = Quaternion.LookRotation(forward, up) * Quaternion.Inverse(Quaternion.LookRotation(axis, roll));
+                _writtenPositions[i] = b.localPosition;
+                _writtenRotations[i] = b.localRotation;
+                _writtenScales[i] = b.localScale;
+            }
+            _solveFrame = Time.frameCount;
+            _directionDot = Vector3.Dot((_propShaftBones[_propShaftBones.Count - 1].position - _propShaftBones[0].position).normalized, _delta.normalized);
         }
 
         private void UpdatePropColliderRadii(float tightWrapMm)
@@ -1005,54 +1171,50 @@ namespace BetterPenetrationPro
             {
                 var c = _propColliders[i];
                 if (c == null) continue;
-                Vector3 ls = c.transform.lossyScale;
-                float avgScale = (Mathf.Abs(ls.x) + Mathf.Abs(ls.y) + Mathf.Abs(ls.z)) / 3f;
-                c.m_Radius = worldR / Mathf.Max(0.001f, avgScale);
+                // This game's DynamicBoneCollider.Collide multiplies the radius by abs(lossyScale.z).
+                c.m_Radius = worldR / Mathf.Max(0.001f, Mathf.Abs(c.transform.lossyScale.z));
             }
         }
 
         public void StepBoundProp(bool enableSuction, float pullOutStr, float pushInStr, float retSpeed, float tightWrapMm)
         {
-            if (BoundPropItem == null || _propColliders.Count == 0) { _propActiveSolveLastFrame = false; return; }
-            if (BoundPropTargetMode <= 0)
-            {
-                if (_propActiveSolveLastFrame) { RestoreShaftScaleAndPosOnly(); _propActiveSolveLastFrame = false; BoundPropSquishPct = 100f; }
-                BoundPropModeTag = "已关闭瞄准";
-                return;
-            }
+            if (BoundPropItem == null) return;
             Transform root = BoundPropItem.objectItem != null ? BoundPropItem.objectItem.transform : BoundPropItem.guideObject?.transformTarget;
             if (root == null) { UnbindProp(); return; }
 
-            ChaControl owner = GetPropOwnerChara(BoundPropItem);
-            if (_propTargetFemale == null || !_propRestCaptured || (_propTargetFemale == owner && !AllowSelfTarget))
-                AttachPropCollidersToNearestFemale(root.position);
-            if (_propTargetFemale == null || !_propRestCaptured)
+            if (_propColliders.Count == 0 || _propColliders.Exists(c => c == null) || _propShaftBones.Exists(b => b == null))
             {
-                if (_propActiveSolveLastFrame) { RestoreShaftScaleAndPosOnly(); _propActiveSolveLastFrame = false; BoundPropSquishPct = 100f; }
-                BoundPropModeTag = IsSelfTargetBlocked ? "已拦截自插（可开自交开关）" : "未找到受方角色";
+                UnbindProp();
                 return;
             }
-
-            // Use cached target entry & true anatomical first-internal-waypoint (KKS verified via oo_base.unity3d:
-            // cf_j_waist02 is LOWER pelvis y=1.003m, BELOW cf_j_waist01 y=1.138m!)
-            Transform targetEntry = BoundPropTargetMode == 2 ? (_propAnaRoot ?? _propVagRoot)
-                                  : BoundPropTargetMode == 3 ? (_propOralRoot ?? _propVagRoot)
-                                  : _propVagRoot;
-            Transform targetInner = BoundPropTargetMode == 3
-                ? (_propInnerHead ?? _propInnerPelvis)
-                : (_propWaist02 ?? _propInnerPelvis);
+            ChaControl owner = GetPropOwnerChara(BoundPropItem);
+            if (_attachedMode != BoundPropTargetMode || (_propTargetFemale != null && _propTargetFemale == owner && !AllowSelfTarget)
+                || (!HasTarget && Time.unscaledTime >= _retryAt && BoundPropTargetMode > 0))
+                AttachPropCollidersToNearestFemale(root.position);
+            if (BoundPropTargetMode <= 0 || !HasTarget)
+            {
+                if (_propActiveSolveLastFrame || _rigidDriven || _offsetEntry != null || _gizmoRoot != null) ReleaseDrive();
+                BoundPropModeTag = BoundPropTargetMode <= 0 ? "已关闭" : IsSelfTargetBlocked ? "请选择搭档，或在高级设置允许自身" : "请选择有对应部位的受方";
+                return;
+            }
+            Transform targetEntry = BoundPropTargetMode == 2 ? _propAnaRoot : BoundPropTargetMode == 3 ? _propOralRoot : _propVagRoot;
+            Transform targetInner = BoundPropTargetMode == 3 ? _propInnerHead : (_propWaist02 != null ? _propWaist02 : _propInnerPelvis);
             if (targetEntry == null || targetInner == null)
             {
-                if (_propActiveSolveLastFrame) { RestoreShaftScaleAndPosOnly(); _propActiveSolveLastFrame = false; BoundPropSquishPct = 100f; }
+                ReleaseDrive();
+                DetachPropCollidersFromFemale();
+                BoundPropModeTag = "目标骨骼缺失，请切换部位或角色";
                 return;
             }
+            if (!enableSuction && _offsetEntry != null) RestoreEntry();
 
             Vector3 entryPos = targetEntry.position
                 + targetEntry.right * (PropEntryOffsetXCm * 0.01f)
                 + targetEntry.up * (PropEntryOffsetYCm * 0.01f)
                 + targetEntry.forward * (PropEntryOffsetZCm * 0.01f);
             Vector3 canalDir = (targetInner.position - entryPos).normalized;
-            if (canalDir.sqrMagnitude < 0.01f) canalDir = Vector3.up;
+            _rawCanal = canalDir;
+            if (canalDir.sqrMagnitude < 0.01f) canalDir = (entryPos - root.position).normalized;
 
             bool isSelfTarget = (_propTargetFemale == owner);
             float solvedDepthMeters = 0f;
@@ -1066,31 +1228,15 @@ namespace BetterPenetrationPro
                     var b0 = _propShaftBones[0];
                     if (b0 == null) { UnbindProp(); return; }
 
-                    // 1) Restore exact rest localPos & localScale BEFORE measuring live segment lengths so our own squish
-                    //    or SetPositionAndRotation never feeds back across frames (while honoring live KKPE/Wardrobe scale on parent/root!).
-                    for (int i = 0; i < n; i++)
-                    {
-                        var bi = _propShaftBones[i];
-                        if (bi == null) { UnbindProp(); return; }
-                        if (i < _propShaftRestLocalPos.Count) bi.localPosition = _propShaftRestLocalPos[i];
-                        if (i < _propShaftRestLocalScale.Count) bi.localScale = _propShaftRestLocalScale[i];
-                    }
-
-                    // Compute true rest world segment lengths in neutral pose (immune to non-uniform parent scale shear!)
-                    Quaternion baseRestWorld = (b0.parent != null ? b0.parent.rotation : Quaternion.identity) * _propShaftRestLocalRot[0];
+                    PauseShaftDynamics();
+                    RestoreShaftRestPose();
                     for (int i = 0; i < n - 1; i++)
-                    {
-                        // Measure actual scaled offset along bone's rest axis in world space
-                        Vector3 childWorldOff = _propShaftBones[i].TransformVector(_propShaftBones[i + 1].localPosition);
-                        _propSegLensScratch[i] = Mathf.Max(0.002f, childWorldOff.magnitude);
-                    }
+                        _propSegLensScratch[i] = Mathf.Max(0.002f, Vector3.Distance(_propShaftBones[i].position, _propShaftBones[i + 1].position));
+                    var last = _propShaftBones[n - 1];
+                    float tipOffset = _tipLocalOffset * last.TransformVector(_propShaftRestLocalDir[n - 1]).magnitude;
+                    _delta = entryPos - b0.position;
+                    _entry = entryPos;
 
-                    // 2) Populate TRUE KKS monotonic anatomical waypoints (verified from oo_base.unity3d!):
-                    //    Vaginal/Anal: E (y=0.94) -> cf_j_waist02 (lower pelvis y=1.00, +6.4cm)
-                    //                  -> mid(a_n_waist_f, a_n_waist_b) (exact belly/back center y=1.10, +16cm)
-                    //                  -> cf_j_spine01 (lower ribs y=1.15, +21cm).
-                    //    Safe cavity cap is measured across pelvis + lower abdomen (E -> waist02 -> midWaist ~16cm)
-                    //    so thick props never push into the narrow twisted upper waist!
                     int wpCount = 0;
                     float cavityArcLen = 0f;
                     Vector3 prevWp = entryPos;
@@ -1128,9 +1274,8 @@ namespace BetterPenetrationPro
                     }
                     float maxDepthCap = cavityArcLen > 0.04f ? Mathf.Max(0.055f, cavityArcLen * Mathf.Clamp(PropMaxDepthRatio, 0.40f, 1.0f)) : 0.125f;
 
-                    // 3) Stateless rest crotch forward & up (depends ONLY on parent transform + initial rest rot, zero drift!)
-                    Vector3 baseFwd = (baseRestWorld * (Vector3)_propShaftRestLocalDir[0]).normalized;
-                    Vector3 baseUp = (baseRestWorld * (Vector3)_propShaftRestLocalUp[0]).normalized;
+                    Vector3 baseFwd = b0.TransformVector(_propShaftRestLocalDir[0]).normalized;
+                    Vector3 baseUp = b0.TransformVector(_propShaftRestLocalUp[0]).normalized;
 
                     var sp = new PenetrationCurveSolver.SolveParams
                     {
@@ -1145,37 +1290,36 @@ namespace BetterPenetrationPro
                         EnableInternalSquish = EnableInternalSquish,
                         MaxInternalDepth = maxDepthCap,
                         CanalWaypoints = _propCanalWaypointsScratch,
-                        CanalWaypointCount = wpCount
+                        CanalWaypointCount = wpCount,
+                        TipOffset = tipOffset
                     };
 
                     var so = PenetrationCurveSolver.SolveChain(
                         in sp, _propSegLensScratch, _propShaftInvRestFrames, n,
                         _propPolylineScratch, _propJointPosScratch, _propWorldRotScratch, _propDesiredScaleScratch);
 
-                    // 4) Apply non-compounding uniform localScale + exact SetPositionAndRotation (matching native BP's AimDanPoints:
-                    //    eliminates non-uniform KKPE/Wardrobe parent scale rotation drift & negative-scale offset!)
-                    for (int i = 0; i < n; i++)
-                    {
-                        float prevW = (i == 0) ? 1f : _propDesiredScaleScratch[i - 1];
-                        float localFactor = _propDesiredScaleScratch[i] / Mathf.Max(0.05f, prevW);
-                        if (i < _propShaftRestLocalScale.Count)
-                            _propShaftBones[i].localScale = _propShaftRestLocalScale[i] * localFactor;
-                        _propShaftBones[i].SetPositionAndRotation(_propJointPosScratch[i], _propWorldRotScratch[i]);
-                    }
+                    _canal = canalDir = so.CanalDirection;
+                    ApplySolvedPose();
                     _propActiveSolveLastFrame = true;
 
-                    BoundPropTotalLenCm = so.TotalLength * 100f;
+                    BoundPropTotalLenCm = (so.TotalLength + tipOffset) * 100f;
                     BoundPropDistCm = so.DistToEntry * 100f;
                     BoundPropSquishPct = so.InternalSquishRatio * 100f;
                     solvedDepthMeters = so.DepthMeters;
-                    string sqTag = so.InternalSquishRatio < 0.985f ? $"·防穿背压缩{Mathf.RoundToInt(so.InternalSquishRatio * 100)}%" : "";
-                    BoundPropModeTag = so.UsedSelfLoop
-                        ? (so.ReachedCanal ? $"自交 U 弯深入{sqTag}" : "自交 U 弯对接中")
-                        : (so.ReachedCanal ? $"脊柱包络同轴深入{sqTag}" : "曲线瞄准逼近中");
+                    if (_hasMeshTip)
+                    {
+                        float signedReach = Vector3.Dot(last.TransformVector(_tipLocalPoint), so.TipDir);
+                        float modeledReach = tipOffset * _propDesiredScaleScratch[n - 1];
+                        if (so.ReachedCanal) solvedDepthMeters = Mathf.Max(0f, solvedDepthMeters + signedReach - modeledReach);
+                        BoundPropTotalLenCm = (so.TotalLength + signedReach / _propDesiredScaleScratch[n - 1]) * 100f;
+                    }
+                    BoundPropModeTag = so.UsedSelfLoop ? "自身弯曲" : so.DirectionLimited ? "已修正反向引导" : "自动对齐";
+                    if (solvedDepthMeters <= 0f) BoundPropModeTag += " · 尚未到达";
                 }
                 else
                 {
-                    _propActiveSolveLastFrame = false;
+                    if (!_rigidDriven) _propRigidRestLocalRot = root.localRotation;
+                    _rigidDriven = true;
                     Vector3 aimDir = (entryPos + canalDir * 0.05f - root.position).normalized;
                     if (aimDir.sqrMagnitude > 0.01f)
                     {
@@ -1193,7 +1337,8 @@ namespace BetterPenetrationPro
             }
             else
             {
-                if (_propActiveSolveLastFrame) { RestoreShaftScaleAndPosOnly(); _propActiveSolveLastFrame = false; BoundPropSquishPct = 100f; }
+                if (_propActiveSolveLastFrame || _rigidDriven) ReleaseDrive();
+                BoundPropDistCm = Vector3.Distance(HasArticulatedShaft ? _propShaftBones[0].position : root.position, entryPos) * 100f;
                 Vector3 tipWorld = _propColliders[_propColliders.Count - 1].transform.position;
                 float proj = Vector3.Dot(tipWorld - entryPos, canalDir);
                 if (proj > 0f && Vector3.Cross(tipWorld - entryPos, canalDir).magnitude < 0.06f)
@@ -1206,7 +1351,7 @@ namespace BetterPenetrationPro
             UpdateAimGizmo(
                 (HasArticulatedShaft && _propShaftBones.Count > 0 && _propShaftBones[0] != null) ? _propShaftBones[0].position : root.position,
                 entryPos,
-                (HasArticulatedShaft && AutoAimBoundProp) ? _propShaftBones.Count : 0);
+                HasArticulatedShaft ? _propShaftBones.Count : 0);
 
             float dt = Mathf.Clamp(Time.deltaTime, 0.001f, 0.05f);
             float rawVel = (solvedDepthMeters - _propPrevDepth) / dt;
@@ -1215,7 +1360,7 @@ namespace BetterPenetrationPro
             BoundPropDepthCm = solvedDepthMeters * 100f;
             BoundPropVelCmS = _propSmoothVel * 100f;
 
-            if (!enableSuction) return;
+            if (!enableSuction) { BoundPropPhase = "随动已关"; return; }
 
             if (solvedDepthMeters > 0.006f)
             {
@@ -1230,11 +1375,13 @@ namespace BetterPenetrationPro
             _propAxialOffset = Mathf.Clamp(_propAxialOffset, -(isOral ? 0.008f : 0.016f) * pullOutStr, (isOral ? 0.005f : 0.011f) * pushInStr);
 
             // Apply realistic coaxial suction along canalDir for Vaginal, Anal, AND Oral!
-            Vector3 restLocal = targetEntry == _propVagRoot ? _propVagRestLocal
-                              : targetEntry == _propAnaRoot ? _propAnaRestLocal
-                              : _propOralRestLocal;
+            if (_offsetEntry == null)
+            {
+                _offsetEntry = targetEntry;
+                _offsetOrigin = targetEntry.localPosition;
+            }
             if (targetEntry.parent != null)
-                targetEntry.localPosition = restLocal + targetEntry.parent.InverseTransformVector(canalDir * _propAxialOffset);
+                targetEntry.localPosition = _offsetOrigin + targetEntry.parent.InverseTransformVector(canalDir * _propAxialOffset);
         }
 
         private void DetachPropCollidersFromFemale()
@@ -1246,12 +1393,7 @@ namespace BetterPenetrationPro
                 for (int j = 0; j < _propColliders.Count; j++) db.m_Colliders.Remove(_propColliders[j]);
             }
             _attachedFemaleDbs.Clear();
-            if (_propRestCaptured)
-            {
-                if (_propVagRoot != null) _propVagRoot.localPosition = _propVagRestLocal;
-                if (_propAnaRoot != null) _propAnaRoot.localPosition = _propAnaRestLocal;
-                if (_propOralRoot != null) _propOralRoot.localPosition = _propOralRestLocal;
-            }
+            RestoreEntry();
             _propRestCaptured = false;
             _propTargetFemale = null;
             _propVagRoot = _propAnaRoot = _propOralRoot = null;
@@ -1260,28 +1402,14 @@ namespace BetterPenetrationPro
 
         public void UnbindProp()
         {
-            DestroyAimGizmo();
+            ReleaseDrive();
             DetachPropCollidersFromFemale();
-
-            // Losslessly restore shaft bone rest poses & scales!
-            for (int i = 0; i < _propShaftBones.Count; i++)
-            {
-                var b = _propShaftBones[i];
-                if (b == null) continue;
-                if (i < _propShaftRestLocalRot.Count) b.localRotation = _propShaftRestLocalRot[i];
-                if (i < _propShaftRestLocalPos.Count) b.localPosition = _propShaftRestLocalPos[i];
-                if (i < _propShaftRestLocalScale.Count) b.localScale = _propShaftRestLocalScale[i];
-            }
-            if (_propRigidRestCaptured && BoundPropItem != null)
-            {
-                Transform root = BoundPropItem.objectItem != null ? BoundPropItem.objectItem.transform : BoundPropItem.guideObject?.transformTarget;
-                if (root != null) root.localRotation = _propRigidRestLocalRot;
-            }
             _propRigidRestCaptured = false;
-
-            for (int i = 0; i < _pausedPropShaftDbs.Count; i++)
-                if (_pausedPropShaftDbs[i] != null) _pausedPropShaftDbs[i].enabled = true;
-            _pausedPropShaftDbs.Clear();
+            _shaftDynamics.Clear();
+            _hasMeshTip = false;
+            _tipLocalOffset = 0f;
+            _overwriteCount = _dbReenabled = _fkSkips = 0;
+            _lastOverwrite = "暂无";
             for (int i = 0; i < _propColliderHosts.Count; i++)
                 if (_propColliderHosts[i] != null) UnityEngine.Object.Destroy(_propColliderHosts[i]);
             _propColliderHosts.Clear(); _propColliders.Clear();

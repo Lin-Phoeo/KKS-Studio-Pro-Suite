@@ -159,6 +159,7 @@ namespace BetterPenetrationPro
             public float MaxInternalDepth;   // optional hard anatomical cavity cap in meters (<=0 = auto from waypoints)
             public Vec3[] CanalWaypoints;    // optional live torso spine waypoints after EntryPos (e.g. waist01, waist02, spine01, spine02)
             public int CanalWaypointCount;   // 0..4
+            public float TipOffset; // Signed axial distance from the last joint to the mesh end.
         }
 
         public struct SolveOutput
@@ -171,6 +172,8 @@ namespace BetterPenetrationPro
             public float DepthMeters;
             public bool ReachedCanal;
             public bool UsedSelfLoop;
+            public Vec3 CanalDirection;
+            public bool DirectionLimited;
             public Vec3 TipDir;
             public Vec3 P1;
             public Vec3 P2;
@@ -329,6 +332,21 @@ namespace BetterPenetrationPro
             Vec3 p1, p2, bezierEnd;
             bool useSelfLoop = p.IsSelfTarget && dist < totalLen * 0.65f;
             res.UsedSelfLoop = useSelfLoop;
+            Vec3 approach = dist > 1e-6f ? (entryPos - p0) / dist : baseFwd;
+            bool guard = !p.IsSelfTarget && dist > 1e-6f;
+            bool Advances(Vec3 step) => Vec3.Dot(step, approach) > 0f &&
+                (Math.Abs(approach.y) < 0.001f || step.y * approach.y > 0f);
+
+            // A backward collar puts its start beyond the entry. Fade to the approach before that happens.
+            if (guard)
+            {
+                float alignment = Vec3.Dot(approach, canalDir);
+                float weight = Clamp01((alignment - 0.15f) / 0.45f);
+                if (!Advances(canalDir)) weight = 0f;
+                res.DirectionLimited = weight < 1f;
+                canalDir = (approach * (1f - weight) + canalDir * weight).Normalized;
+            }
+            res.CanalDirection = canalDir;
 
             float collar = 0f;
             if (useSelfLoop)
@@ -398,6 +416,17 @@ namespace BetterPenetrationPro
 
                 p1 = p0 + t0 * h0;
                 p2 = bezierEnd - t1 * h1;
+                // A cubic derivative is a nonnegative combination of the three control edges.
+                if (guard && (!Advances(p1 - p0) || !Advances(p2 - p1) || !Advances(bezierEnd - p2)))
+                {
+                    collar = 0f;
+                    bezierEnd = entryPos;
+                    p1 = p0 + toE * (dist / 3f);
+                    p2 = entryPos - toE * (dist / 3f);
+                    canalDir = approach;
+                    res.CanalDirection = canalDir;
+                    res.DirectionLimited = true;
+                }
             }
 
             res.P1 = p1;
@@ -406,12 +435,6 @@ namespace BetterPenetrationPro
             // Sample Bezier (P0 -> bezierEnd) into polylineScratch[0..BezierSteps]
             float curveArcLen = 0f;
             polylineScratch[0] = p0;
-            if (!useSelfLoop && dist < 0.005f)
-            {
-                for (int k = 1; k <= BezierSteps; k++)
-                    polylineScratch[k] = entryPos;
-            }
-            else
             {
                 for (int k = 1; k <= BezierSteps; k++)
                 {
@@ -425,7 +448,7 @@ namespace BetterPenetrationPro
             res.CurveLengthToEntry = totalCurveToEntry;
 
             int entryPolyIdx = BezierSteps;
-            if (collar > 1e-4f)
+            if (collar > 0f)
             {
                 entryPolyIdx = BezierSteps + 1;
                 polylineScratch[entryPolyIdx] = entryPos;
@@ -440,7 +463,7 @@ namespace BetterPenetrationPro
             int wpCount = 0;
             if (p.CanalWaypoints != null && p.CanalWaypointCount > 0)
             {
-                int rawN = Math.Min(4, p.CanalWaypointCount);
+                int rawN = Math.Min(p.CanalWaypoints.Length, Math.Min(4, p.CanalWaypointCount));
                 Vec3 prevK = entryPos;
                 Vec3 prevStep = canalDir;
                 for (int w = 0; w < rawN; w++)
@@ -450,7 +473,11 @@ namespace BetterPenetrationPro
                     float stepLen = step.Magnitude;
                     if (stepLen < 0.005f) continue;
                     Vec3 stepDir = step / stepLen;
-                    // Reject any waypoint that reverses > 110 deg against previous canal progress (prevents zig-zag loops!)
+                    if (guard && (!Advances(step) || Vec3.Dot(stepDir, prevStep) < 0.5f))
+                    {
+                        res.DirectionLimited = true;
+                        break;
+                    }
                     if (wpCount > 0 && Vec3.Dot(stepDir, prevStep) < -0.35f) continue;
                     if (wpCount == 0) clean0 = kw;
                     else if (wpCount == 1) clean1 = kw;
@@ -492,6 +519,12 @@ namespace BetterPenetrationPro
                     else { a = k2; b = k3; c = k4; d = kPost; }
 
                     Vec3 pt = EvalCentripetalCatmullRom(a, b, c, d, lt);
+                    // Catmull-Rom can overshoot even with ordered knots.
+                    if (guard && !Advances(pt - prevPt))
+                    {
+                        pt = prevPt + canalDir * (Vec3.Distance(b, c) * spans / spineSamples);
+                        res.DirectionLimited = true;
+                    }
                     spineArcLen += Vec3.Distance(prevPt, pt);
                     polylineScratch[entryPolyIdx + j] = pt;
                     prevPt = pt;
@@ -521,11 +554,8 @@ namespace BetterPenetrationPro
             }
             res.SafeCanalLimit = safeCanalLimit;
 
-            // 3. Hard-Enforced Anti-Poke-Out Elastic Squish:
-            // Compute exact inside length (including any segment straddling E AND glans tip!) and enforce
-            // strict containment <= safeCanalLimit (no 0.42 artificial floor breaking extreme 40cm props!).
-            float glansExtraBase = segLens[boneCount - 2] * 0.45f;
-            float wantInsideLen = (totalLen + glansExtraBase) - totalCurveToEntry;
+            float tipOffset = p.TipOffset;
+            float wantInsideLen = totalLen + tipOffset - totalCurveToEntry;
             float squishRatio = 1f;
             if (p.EnableInternalSquish && wantInsideLen > safeCanalLimit && safeCanalLimit > 0.03f)
             {
@@ -566,7 +596,7 @@ namespace BetterPenetrationPro
                     // Strict hard-cap against remaining safe torso arc (reserving space for glans tip!)
                     if (curPolyIdx >= entryPolyIdx)
                     {
-                        float glansReserve = glansExtraBase * squishRatio;
+                        float glansReserve = Math.Max(0f, tipOffset) * squishRatio;
                         float remSafe = Math.Max(0.002f, safeCanalLimit - glansReserve - usedInsideArc);
                         int remSegs = (boneCount - 1) - i;
                         float maxAllowedThisSeg = remSafe / Math.Max(1, remSegs) * 1.05f;
@@ -644,17 +674,19 @@ namespace BetterPenetrationPro
             outWorldRot[boneCount - 1] = Quat.LookRotation(prevDir, prevUp) * invRestFrameRots[boneCount - 1];
             res.TipDir = prevDir;
 
-            // 6. Exact Penetration Depth along anatomical canal arc!
-            float glansExtra = glansExtraBase * ((curPolyIdx >= entryPolyIdx) ? squishRatio : 1f);
+            // A terminal joint can extend beyond the last weighted vertex.
+            float tipScale = outDesiredWorldScale != null && outDesiredWorldScale.Length >= boneCount
+                ? outDesiredWorldScale[boneCount - 1] : squishRatio;
+            float glansExtra = tipOffset * tipScale;
             if (curPolyIdx >= entryPolyIdx)
             {
-                res.ReachedCanal = true;
                 // Arc length along internal canal from entryPolyIdx to outJointPos[boneCount-1]
                 float insideArc = 0f;
                 for (int k = entryPolyIdx; k < curPolyIdx; k++)
                     insideArc += Vec3.Distance(polylineScratch[k], polylineScratch[k + 1]);
                 insideArc += Vec3.Distance(polylineScratch[curPolyIdx], outJointPos[boneCount - 1]);
-                res.DepthMeters = insideArc + glansExtra;
+                res.DepthMeters = Math.Max(0f, insideArc + glansExtra);
+                res.ReachedCanal = res.DepthMeters > 0f;
             }
             else
             {

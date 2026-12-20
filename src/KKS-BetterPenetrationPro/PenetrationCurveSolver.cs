@@ -368,20 +368,23 @@ namespace BetterPenetrationPro
 
                 float turnAngle = (float)Math.Acos(Clamp(Vec3.Dot(toE, canalDir), -1f, 1f));
                 float collarNeed = Clamp01((turnAngle - 0.15f) / 1.05f) * entryAlign;
-                collar = Math.Min(maxSeg * 0.92f, dist * 0.44f) * collarNeed * Lerp(0.70f, 1.0f, bend);
+                // Keep collar >= maxSeg when distance allows so bone chords never corner-cut EntryPos, while bounding by 0.48*dist at very close range.
+                collar = Math.Min(maxSeg * 1.12f, dist * 0.48f) * collarNeed * Lerp(0.85f, 1.0f, bend);
                 bezierEnd = entryPos - canalDir * collar;
 
                 Vec3 toBezEnd = bezierEnd - p0;
                 float bezDist = toBezEnd.Magnitude;
                 Vec3 toEndDir = bezDist > 1e-4f ? (toBezEnd / bezDist) : toE;
 
+                // Dampen baseFwd pull when base is close & angled away from target so shaft goes cleanly toward partner instead of looping back!
                 float baseDot = Vec3.Dot(baseFwd, toEndDir);
-                float baseInfluence = 0.34f * bend * Clamp01((baseDot + 0.35f) / 1.35f);
+                float nearDamp = Clamp01((dist - 0.04f) / 0.10f);
+                float baseInfluence = 0.34f * bend * Clamp01((baseDot + 0.15f) / 1.15f) * Lerp(0.35f, 1.0f, nearDamp);
                 Vec3 t0 = SlerpUnit(toEndDir, baseFwd, baseInfluence, baseUp);
                 Vec3 t1 = SlerpUnit(toEndDir, canalDir, alignWeight, baseUp);
 
-                float h0 = bezDist * Lerp(0.28f, 0.42f, bend) * bend;
-                float h1 = bezDist * Lerp(0.32f, 0.46f, bend) * Lerp(0.45f, 1.0f, bend);
+                float h0 = bezDist * Lerp(0.22f, 0.38f, bend) * bend * (baseDot < 0f ? 0.55f : 1.0f);
+                float h1 = bezDist * Lerp(0.28f, 0.44f, bend) * Lerp(0.45f, 1.0f, bend);
 
                 if (turnAngle > 1.05f && entryAlign > 0.25f)
                 {

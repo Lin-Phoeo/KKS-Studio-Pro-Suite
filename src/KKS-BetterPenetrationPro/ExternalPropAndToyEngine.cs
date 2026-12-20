@@ -437,9 +437,12 @@ namespace BetterPenetrationPro
         public bool AutoAimBoundProp = true;
         public bool AllowSelfTarget = false;          // Default false (auto-picks partner); enable for smooth U-loop self-penetration!
         public bool EnableInternalSquish = true;      // Prevent extra-long props from poking out of bent backs/flanks/skulls!
+        public bool ShowAimGizmo = false;             // Optional HideAndDontSave 3D aim line + base(green)/entry(pink) spheres for instant visual confirmation!
         public float PropMaxDepthRatio = 0.78f;       // 0.40..1.00 of true pelvis-to-mid-waist cavity (E -> waist02 -> mid(waist_f,waist_b))
         public float PropBendSmoothness = 0.65f;      // 0..1 natural C1 curve smoothness
-        public float PropEntryOffsetCm = 0.0f;        // -4..+4 cm fine entry vertical offset
+        public float PropEntryOffsetXCm = 0.0f;       // -6..+6 cm fine entry left/right offset
+        public float PropEntryOffsetYCm = 0.0f;       // -6..+6 cm fine entry up/down offset
+        public float PropEntryOffsetZCm = 0.0f;       // -6..+6 cm fine entry front/back offset
         public float PropSelfLoopRadiusCm = 7.5f;     // 4..16 cm teardrop U-loop radius for self-penetration
         public int BoundPropTargetMode = 1;           // 0=Off, 1=Vaginal, 2=Anal, 3=Oral
         public float BoundPropDepthCm { get; private set; }
@@ -912,6 +915,78 @@ namespace BetterPenetrationPro
             }
         }
 
+        private GameObject _gizmoRoot;
+        private LineRenderer _gizmoLine;
+        private Transform _gizmoBaseDot, _gizmoEntryDot;
+        private Material _gizmoLineMat, _gizmoBaseMat, _gizmoEntryMat;
+
+        private void EnsureGizmoObjects()
+        {
+            if (_gizmoRoot != null) return;
+            Shader sh = Shader.Find("Sprites/Default") ?? Shader.Find("Unlit/Color") ?? Shader.Find("Standard");
+            _gizmoRoot = new GameObject("BPPro_AimGizmo_Temp") { hideFlags = HideFlags.HideAndDontSave };
+
+            _gizmoLine = _gizmoRoot.AddComponent<LineRenderer>();
+            _gizmoLine.useWorldSpace = true;
+            _gizmoLine.startWidth = 0.0045f;
+            _gizmoLine.endWidth = 0.0030f;
+            _gizmoLine.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            _gizmoLine.receiveShadows = false;
+            _gizmoLineMat = new Material(sh) { hideFlags = HideFlags.HideAndDontSave, color = new Color(0.15f, 0.92f, 1.0f, 0.95f) };
+            _gizmoLine.material = _gizmoLineMat;
+
+            var bSphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            bSphere.name = "BPPro_GizmoBase"; bSphere.hideFlags = HideFlags.HideAndDontSave;
+            UnityEngine.Object.Destroy(bSphere.GetComponent<Collider>());
+            bSphere.transform.SetParent(_gizmoRoot.transform, false);
+            bSphere.transform.localScale = Vector3.one * 0.018f;
+            _gizmoBaseMat = new Material(sh) { hideFlags = HideFlags.HideAndDontSave, color = new Color(0.20f, 0.98f, 0.45f, 0.95f) };
+            bSphere.GetComponent<Renderer>().material = _gizmoBaseMat;
+            _gizmoBaseDot = bSphere.transform;
+
+            var eSphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            eSphere.name = "BPPro_GizmoEntry"; eSphere.hideFlags = HideFlags.HideAndDontSave;
+            UnityEngine.Object.Destroy(eSphere.GetComponent<Collider>());
+            eSphere.transform.SetParent(_gizmoRoot.transform, false);
+            eSphere.transform.localScale = Vector3.one * 0.022f;
+            _gizmoEntryMat = new Material(sh) { hideFlags = HideFlags.HideAndDontSave, color = new Color(1.0f, 0.28f, 0.68f, 0.95f) };
+            eSphere.GetComponent<Renderer>().material = _gizmoEntryMat;
+            _gizmoEntryDot = eSphere.transform;
+        }
+
+        private void DestroyAimGizmo()
+        {
+            if (_gizmoRoot != null) UnityEngine.Object.Destroy(_gizmoRoot);
+            if (_gizmoLineMat != null) UnityEngine.Object.Destroy(_gizmoLineMat);
+            if (_gizmoBaseMat != null) UnityEngine.Object.Destroy(_gizmoBaseMat);
+            if (_gizmoEntryMat != null) UnityEngine.Object.Destroy(_gizmoEntryMat);
+            _gizmoRoot = null; _gizmoLine = null; _gizmoBaseDot = null; _gizmoEntryDot = null;
+            _gizmoLineMat = null; _gizmoBaseMat = null; _gizmoEntryMat = null;
+        }
+
+        private void UpdateAimGizmo(Vector3 basePos, Vector3 entryPos, int jointCount)
+        {
+            if (!ShowAimGizmo) { if (_gizmoRoot != null) DestroyAimGizmo(); return; }
+            EnsureGizmoObjects();
+            if (_gizmoBaseDot != null) _gizmoBaseDot.position = basePos;
+            if (_gizmoEntryDot != null) _gizmoEntryDot.position = entryPos;
+            if (_gizmoLine != null)
+            {
+                if (jointCount >= 2 && _propJointPosScratch != null)
+                {
+                    _gizmoLine.positionCount = jointCount;
+                    for (int i = 0; i < jointCount; i++)
+                        _gizmoLine.SetPosition(i, _propJointPosScratch[i]);
+                }
+                else
+                {
+                    _gizmoLine.positionCount = 2;
+                    _gizmoLine.SetPosition(0, basePos);
+                    _gizmoLine.SetPosition(1, entryPos);
+                }
+            }
+        }
+
         private void RestoreShaftScaleAndPosOnly()
         {
             for (int i = 0; i < _propShaftBones.Count; i++)
@@ -972,7 +1047,10 @@ namespace BetterPenetrationPro
                 return;
             }
 
-            Vector3 entryPos = targetEntry.position + targetEntry.up * (PropEntryOffsetCm * 0.01f);
+            Vector3 entryPos = targetEntry.position
+                + targetEntry.right * (PropEntryOffsetXCm * 0.01f)
+                + targetEntry.up * (PropEntryOffsetYCm * 0.01f)
+                + targetEntry.forward * (PropEntryOffsetZCm * 0.01f);
             Vector3 canalDir = (targetInner.position - entryPos).normalized;
             if (canalDir.sqrMagnitude < 0.01f) canalDir = Vector3.up;
 
@@ -1125,6 +1203,10 @@ namespace BetterPenetrationPro
 
             // Update DynamicBoneCollider radii AFTER all bone transforms & scales are finalized (zero 1-frame lag!)
             UpdatePropColliderRadii(tightWrapMm);
+            UpdateAimGizmo(
+                (HasArticulatedShaft && _propShaftBones.Count > 0 && _propShaftBones[0] != null) ? _propShaftBones[0].position : root.position,
+                entryPos,
+                (HasArticulatedShaft && AutoAimBoundProp) ? _propShaftBones.Count : 0);
 
             float dt = Mathf.Clamp(Time.deltaTime, 0.001f, 0.05f);
             float rawVel = (solvedDepthMeters - _propPrevDepth) / dt;
@@ -1178,6 +1260,7 @@ namespace BetterPenetrationPro
 
         public void UnbindProp()
         {
+            DestroyAimGizmo();
             DetachPropCollidersFromFemale();
 
             // Losslessly restore shaft bone rest poses & scales!

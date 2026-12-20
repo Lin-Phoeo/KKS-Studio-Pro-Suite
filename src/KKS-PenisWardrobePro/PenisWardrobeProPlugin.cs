@@ -88,7 +88,7 @@ namespace PenisWardrobePro
         public string Key => $"{Group}/{Category}/{No}";
     }
 
-    [BepInPlugin("org.claude.kks.peniswardrobe.pro", "外挂阳具衣橱 · Penis Wardrobe Pro", "1.3.0")]
+    [BepInPlugin("org.claude.kks.peniswardrobe.pro", "外挂阳具衣橱 · Penis Wardrobe Pro", "1.4.0")]
     [BepInProcess("CharaStudio")]
     [BepInDependency("marco.kkapi", BepInDependency.DependencyFlags.SoftDependency)]
     public class PenisWardrobeProPlugin : BaseUnityPlugin
@@ -166,6 +166,7 @@ namespace PenisWardrobePro
         private Font _crispFont;
         private Texture2D _texBg, _texCard, _texBtn, _texBtnAct, _texBtnDanger, _texPill, _texField;
         private GUIStyle _stWin, _stCard, _stTitle, _stSec, _stLbl, _stSub, _stBtn, _stBtnAct, _stBtnDanger, _stPill, _stBadge, _stField, _stRow;
+        private readonly Dictionary<ChaControl, Texture2D> _skinSwatchCache = new Dictionary<ChaControl, Texture2D>(8);
 
         private void Awake()
         {
@@ -196,12 +197,64 @@ namespace PenisWardrobePro
             try { StudioSaveLoadApi.RegisterExtraBehaviour<WardrobeSceneHook>("org.claude.kks.peniswardrobe.scene"); }
             catch { }
 
-            Logger.LogInfo("PenisWardrobePro v1.0.0 loaded (Standalone Penis Wardrobe · Replace/Multi Mode + Real Uninstall + Full Catalog + Manual Size/Pose/DB/ME + Presets, Hotkey: Ctrl+Shift+P)");
+            Logger.LogInfo("PenisWardrobePro v1.4.0 loaded (Standalone Penis Wardrobe · Skin Swatches + BP Pro 1-Click Handshake + Replace/Multi + Full Manual Tuning, Hotkey: Ctrl+Shift+P)");
         }
 
         private void OnDestroy()
         {
+            foreach (var tex in _skinSwatchCache.Values)
+                if (tex != null) Destroy(tex);
+            _skinSwatchCache.Clear();
             if (Instance == this) Instance = null;
+        }
+
+        private Texture2D GetSkinSwatch(ChaControl ch)
+        {
+            if (ch == null) return null;
+            if (_skinSwatchCache.TryGetValue(ch, out var cached) && cached != null) return cached;
+            Color c = ch.fileBody != null ? ch.fileBody.skinMainColor : new Color(0.95f, 0.85f, 0.80f, 1f);
+            c.a = 1f;
+            var t = new Texture2D(1, 1, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave };
+            t.SetPixel(0, 0, c);
+            t.Apply();
+            _skinSwatchCache[ch] = t;
+            return t;
+        }
+
+        /// <summary>
+        /// Zero-coupling soft handshake entry called by BetterPenetrationPro's header button.
+        /// </summary>
+        public void OpenPanelForChara(ChaControl target)
+        {
+            BuildWardrobeCatalogIfNeeded();
+            RefreshSceneState();
+            if (target != null)
+            {
+                for (int i = 0; i < _charas.Count; i++)
+                {
+                    if (_charas[i]?.charInfo == target) { _selCharaIdx = i; _activeItem = null; RefreshSceneState(); break; }
+                }
+            }
+            _showPanel = true;
+        }
+
+        private void SendItemToBpPro(OCIItem item)
+        {
+            try
+            {
+                if (BepInEx.Bootstrap.Chainloader.PluginInfos.TryGetValue("org.claude.kks.bp.pro", out var info) && info?.Instance != null)
+                {
+                    var mi = AccessTools.Method(info.Instance.GetType(), "OpenAndBindProp");
+                    if (mi != null)
+                    {
+                        mi.Invoke(info.Instance, new object[] { item });
+                        Toast(item != null ? $"已送入 BP Pro 绑定曲线：{item.treeNodeObject?.textName ?? item.objectItem?.name}" : "已打开 BP Pro 面板");
+                        return;
+                    }
+                }
+            }
+            catch { }
+            Toast("未检测到 BP Pro v6.8+，请按 Ctrl+Alt+P 手动打开 BetterPenetration Pro");
         }
 
         internal void OnSceneChanged(bool loaded)
@@ -882,12 +935,14 @@ namespace PenisWardrobePro
 
             // Header
             GUILayout.BeginHorizontal();
-            GUILayout.Label("★ 外挂阳具衣橱 · Penis Wardrobe Pro v1.3", _stTitle);
+            GUILayout.Label("★ 外挂阳具衣橱 · Penis Wardrobe Pro v1.4", _stTitle);
             GUILayout.FlexibleSpace();
+            if (GUILayout.Button("◆ BP 物理", _stBtn, GUILayout.Width(72f), GUILayout.Height(24f)))
+                SendItemToBpPro(_activeItem);
             if (GUILayout.Button("收起", _stBtn, GUILayout.Width(48f), GUILayout.Height(24f))) _showPanel = false;
             GUILayout.EndHorizontal();
 
-            // Character Switcher (Male & Female!)
+            // Character Switcher (Male & Female + Real Skin Swatches!)
             GUILayout.BeginVertical(_stCard);
             if (_charas.Count == 0)
             {
@@ -903,7 +958,9 @@ namespace PenisWardrobePro
                     string sexTag = ch.charInfo.sex == 0 ? "男" : "女";
                     string nm = (ch.charInfo.fileParam?.fullname ?? ch.treeNodeObject?.textName ?? $"角{i + 1}").Trim();
                     if (nm.Length > 7) nm = nm.Substring(0, 7);
-                    if (GUILayout.Button($"[{sexTag}]{nm}", _selCharaIdx == i ? _stBtnAct : _stBtn, GUILayout.Height(23f)))
+                    var sw = GetSkinSwatch(ch.charInfo);
+                    var gc = sw != null ? new GUIContent($" [{sexTag}]{nm}", sw) : new GUIContent($"[{sexTag}]{nm}");
+                    if (GUILayout.Button(gc, _selCharaIdx == i ? _stBtnAct : _stBtn, GUILayout.Height(23f)))
                     {
                         _selCharaIdx = i;
                         _activeItem = null;
@@ -990,10 +1047,15 @@ namespace PenisWardrobePro
                         Studio.Studio.Instance?.treeNodeCtrl?.SelectSingle(it.treeNodeObject);
                         Toast("已选中：" + nm + "（可直接拉坐标轴或切到②页精调）");
                     }
+                    if (GUILayout.Button("送BP插", _stBtnAct, GUILayout.Width(54f), GUILayout.Height(25f)))
+                    {
+                        _activeItem = it;
+                        SendItemToBpPro(it);
+                    }
                     bool vis = it.treeNodeObject.visible;
-                    if (GUILayout.Button(vis ? "显" : "隐", vis ? _stBtn : _stBtnAct, GUILayout.Width(30f), GUILayout.Height(25f)))
+                    if (GUILayout.Button(vis ? "显" : "隐", vis ? _stBtn : _stBtnAct, GUILayout.Width(28f), GUILayout.Height(25f)))
                         it.treeNodeObject.SetVisible(!vis);
-                    if (GUILayout.Button("真卸载", _stBtnDanger, GUILayout.Width(54f), GUILayout.Height(25f)))
+                    if (GUILayout.Button("真卸载", _stBtnDanger, GUILayout.Width(52f), GUILayout.Height(25f)))
                     {
                         DeleteItemReally(it);
                         RefreshSceneState();
@@ -1147,7 +1209,9 @@ namespace PenisWardrobePro
             GUILayout.BeginHorizontal();
             GUILayout.Label($"正在精调：{actName}", _stSec);
             GUILayout.FlexibleSpace();
-            if (curChara != null && GUILayout.Button("一键匹配角色肤色", _stBtnAct, GUILayout.Width(116f), GUILayout.Height(22f)))
+            if (GUILayout.Button("● 送入 BP Pro 弯曲插入 ➔", _stBtnAct, GUILayout.Width(164f), GUILayout.Height(22f)))
+                SendItemToBpPro(_activeItem);
+            if (curChara != null && GUILayout.Button("匹配肤色", _stBtn, GUILayout.Width(64f), GUILayout.Height(22f)))
                 Toast(ApplyCharaSkinTone(_activeItem, curChara));
             GUILayout.EndHorizontal();
 

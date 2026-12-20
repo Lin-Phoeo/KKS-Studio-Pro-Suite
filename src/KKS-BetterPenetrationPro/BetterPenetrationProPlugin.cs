@@ -60,11 +60,20 @@ namespace BetterPenetrationPro
         }
     }
 
+    [DefaultExecutionOrder(32000)]
+    internal class BpProLatePostRunner : MonoBehaviour
+    {
+        private void LateUpdate()
+        {
+            BetterPenetrationProPlugin.Instance?.RunPostLateUpdate();
+        }
+    }
+
     /// <summary>
-    /// KKS BetterPenetration Pro v6.6.0
+    /// KKS BetterPenetration Pro v6.9.4
     /// Clean 3-Tier Studio Architecture: [① 基础交互 (裸装干净)] · [② 扩展玩法 (避孕套/飞机杯/外挂C1曲线)] · [③ 预设工坊 (自定义+A/B对比)]
     /// </summary>
-    [BepInPlugin("org.claude.kks.bp.pro", "真实交互物理引擎 · BetterPenetration Pro", "6.9.1")]
+    [BepInPlugin("org.claude.kks.bp.pro", "真实交互物理引擎 · BetterPenetration Pro", "6.9.5")]
     [BepInDependency("animal42069.KKSbetterpenetration", BepInDependency.DependencyFlags.SoftDependency)]
     [BepInDependency("marco.kkapi", BepInDependency.DependencyFlags.SoftDependency)]
     public class BetterPenetrationProPlugin : BaseUnityPlugin
@@ -188,7 +197,27 @@ namespace BetterPenetrationPro
             catch (Exception ex) { Logger.LogWarning("SceneSaveLoad registration skipped: " + ex.Message); }
 
             InitReflectionAndPatch();
-            Logger.LogInfo("BetterPenetration Pro v6.6.0 loaded (C1 Bezier Multi-Bone External Prop Solver + Optional Self-Target U-Loop + ItemFKCtrl Guard + Genital Outline Softening, Hotkey: Ctrl+Alt+P)");
+            gameObject.AddComponent<BpProLatePostRunner>();
+            Camera.onPreCull += OnCameraPreCull;
+            Logger.LogInfo("BetterPenetration Pro v6.9.4 loaded (DefaultExecutionOrder(32000) + onPreCull Skin Lock + Auto Base Pivot + Screen-Space 3D Gizmo, Hotkey: Ctrl+Alt+P)");
+        }
+
+        internal void RunPostLateUpdate()
+        {
+            if (Studio.Studio.Instance == null) return;
+            ToyEngine.StepBoundProp(
+                EnableSuctionEngine.Value,
+                PullOutSuctionStrength.Value,
+                PushInTuckDepth.Value,
+                LipElasticReturn.Value,
+                TightWrapRadiusMm.Value);
+        }
+
+        private void OnCameraPreCull(Camera cam)
+        {
+            if (cam == null) return;
+            if (cam == Camera.main || cam.name == "Main Camera")
+                ToyEngine.EnforceBeforeRender(msg => Logger.LogWarning(msg));
         }
 
         private void InitReflectionAndPatch()
@@ -282,6 +311,7 @@ namespace BetterPenetrationPro
 
         private void OnDestroy()
         {
+            Camera.onPreCull -= OnCameraPreCull;
             ApplyGenitalOutlineMode(false);
             ToyEngine.DisposeAll();
             RestoreAllSuctionBones();
@@ -467,7 +497,7 @@ namespace BetterPenetrationPro
                 }
             }
 
-            ToyEngine.StepBoundProp(EnableSuctionEngine.Value, PullOutSuctionStrength.Value, PushInTuckDepth.Value, LipElasticReturn.Value, TightWrapRadiusMm.Value);
+            // StepBoundProp runs dead-last via BpProLatePostRunner [DefaultExecutionOrder(32000)] so all DynamicBones/FK/KKPE have already finished!
             ToyEngine.StepOnahole();
         }
 
@@ -738,6 +768,7 @@ namespace BetterPenetrationPro
         private void OnGUI()
         {
             ModernUiStyle.EnsureInit();
+            ToyEngine.DrawAimGizmoOverlay();
             if (ShowCornerPill.Value && !_showPanel)
                 _pillRect = GUI.Window(PillWindowId, _pillRect, DrawCornerPill, "", GUIStyle.none);
             if (_showPanel)
@@ -765,7 +796,7 @@ namespace BetterPenetrationPro
             GUILayout.BeginHorizontal();
             GUILayout.Label("◆ BetterPenetration Pro", ModernUiStyle.HeaderTitle);
             GUILayout.FlexibleSpace();
-            GUILayout.Label("v6.9.1", ModernUiStyle.LabelSub, GUILayout.Width(38f));
+            GUILayout.Label("v6.9.5", ModernUiStyle.LabelSub, GUILayout.Width(38f));
             if (GUILayout.Button("★ 阳具衣橱", ModernUiStyle.BtnDefault, GUILayout.Width(76f), GUILayout.Height(24f)))
                 OpenWardrobeProPanel(ToyEngine.BoundPropOwner ?? curMale ?? (_femaleList.Count > 0 ? _femaleList[0] : null));
             if (GUILayout.Button("收起", ModernUiStyle.BtnDefault, GUILayout.Width(48f), GUILayout.Height(24f))) _showPanel = false;

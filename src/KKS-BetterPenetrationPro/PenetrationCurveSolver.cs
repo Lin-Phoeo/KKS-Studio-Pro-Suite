@@ -333,20 +333,9 @@ namespace BetterPenetrationPro
             bool useSelfLoop = p.IsSelfTarget && dist < totalLen * 0.65f;
             res.UsedSelfLoop = useSelfLoop;
             Vec3 approach = dist > 1e-6f ? (entryPos - p0) / dist : baseFwd;
-            bool guard = !p.IsSelfTarget && dist > 1e-6f;
-            bool Advances(Vec3 step) => Vec3.Dot(step, approach) > 0f &&
-                (Math.Abs(approach.y) < 0.001f || step.y * approach.y > 0f);
-
-            // A backward collar puts its start beyond the entry. Fade to the approach before that happens.
-            if (guard)
-            {
-                float alignment = Vec3.Dot(approach, canalDir);
-                float weight = Clamp01((alignment - 0.15f) / 0.45f);
-                if (!Advances(canalDir)) weight = 0f;
-                res.DirectionLimited = weight < 1f;
-                canalDir = (approach * (1f - weight) + canalDir * weight).Normalized;
-            }
+            float approachCanalDot = Vec3.Dot(approach, canalDir);
             res.CanalDirection = canalDir;
+            res.DirectionLimited = false;
 
             float collar = 0f;
             if (useSelfLoop)
@@ -386,45 +375,41 @@ namespace BetterPenetrationPro
 
                 float turnAngle = (float)Math.Acos(Clamp(Vec3.Dot(toE, canalDir), -1f, 1f));
                 float collarNeed = Clamp01((turnAngle - 0.15f) / 1.05f) * entryAlign;
-                // Keep collar >= maxSeg when distance allows so bone chords never corner-cut EntryPos, while bounding by 0.48*dist at very close range.
-                collar = Math.Min(maxSeg * 1.12f, dist * 0.48f) * collarNeed * Lerp(0.85f, 1.0f, bend);
+                // Only shorten lead-in collar when canal points strongly backward (> 110 deg) against approach so normal 90 deg standing/doggy poses still enter coaxially into the upward vaginal canal!
+                float oppFade = Clamp01((approachCanalDot + 0.65f) / 0.45f);
+                collar = Math.Min(maxSeg * 1.05f, dist * 0.42f) * collarNeed * Lerp(0.80f, 1.0f, bend) * oppFade;
                 bezierEnd = entryPos - canalDir * collar;
 
                 Vec3 toBezEnd = bezierEnd - p0;
                 float bezDist = toBezEnd.Magnitude;
                 Vec3 toEndDir = bezDist > 1e-4f ? (toBezEnd / bezDist) : toE;
 
-                // Dampen baseFwd pull when base is close & angled away from target so shaft goes cleanly toward partner instead of looping back!
+                // Dampen baseFwd pull when base is close or angled away from target so shaft goes cleanly toward partner instead of looping back!
                 float baseDot = Vec3.Dot(baseFwd, toEndDir);
                 float nearDamp = Clamp01((dist - 0.04f) / 0.10f);
                 float baseInfluence = 0.34f * bend * Clamp01((baseDot + 0.15f) / 1.15f) * Lerp(0.35f, 1.0f, nearDamp);
                 Vec3 t0 = SlerpUnit(toEndDir, baseFwd, baseInfluence, baseUp);
-                Vec3 t1 = SlerpUnit(toEndDir, canalDir, alignWeight, baseUp);
+                Vec3 t1 = SlerpUnit(toEndDir, canalDir, alignWeight * Lerp(0.35f, 1.0f, oppFade), baseUp);
 
-                float h0 = bezDist * Lerp(0.22f, 0.38f, bend) * bend * (baseDot < 0f ? 0.55f : 1.0f);
-                float h1 = bezDist * Lerp(0.28f, 0.44f, bend) * Lerp(0.45f, 1.0f, bend);
+                float h0 = bezDist * Lerp(0.20f, 0.35f, bend) * bend * (baseDot < 0f ? 0.50f : 1.0f);
+                float h1 = bezDist * Lerp(0.24f, 0.40f, bend) * Lerp(0.45f, 1.0f, bend);
 
                 if (turnAngle > 1.05f && entryAlign > 0.25f)
                 {
-                    float hookFactor = Clamp01((turnAngle - 1.05f) / 1.40f);
-                    float minHook = Math.Min(0.055f, totalLen * 0.22f) * Lerp(0.50f, 1.0f, bend) * entryAlign * hookFactor;
+                    float hookFactor = Clamp01((turnAngle - 1.05f) / 1.40f) * oppFade;
+                    float minHook = Math.Min(0.045f, totalLen * 0.18f) * Lerp(0.50f, 1.0f, bend) * entryAlign * hookFactor;
                     if (h1 < minHook) h1 = minHook;
-                    float maxH = totalLen * 0.34f;
+                    float maxH = totalLen * 0.30f;
                     if (h0 > maxH) h0 = maxH;
                     if (h1 > maxH) h1 = maxH;
                 }
 
                 p1 = p0 + t0 * h0;
                 p2 = bezierEnd - t1 * h1;
-                // A cubic derivative is a nonnegative combination of the three control edges.
-                if (guard && (!Advances(p1 - p0) || !Advances(p2 - p1) || !Advances(bezierEnd - p2)))
+                // Prevent backward-looping external handle ONLY (NEVER override the anatomical internal canalDir after EntryPos!).
+                if (Vec3.Dot(p1 - p0, approach) < 0f)
                 {
-                    collar = 0f;
-                    bezierEnd = entryPos;
-                    p1 = p0 + toE * (dist / 3f);
-                    p2 = entryPos - toE * (dist / 3f);
-                    canalDir = approach;
-                    res.CanalDirection = canalDir;
+                    p1 = p0 + toEndDir * (bezDist * 0.28f);
                     res.DirectionLimited = true;
                 }
             }
@@ -473,11 +458,7 @@ namespace BetterPenetrationPro
                     float stepLen = step.Magnitude;
                     if (stepLen < 0.005f) continue;
                     Vec3 stepDir = step / stepLen;
-                    if (guard && (!Advances(step) || Vec3.Dot(stepDir, prevStep) < 0.5f))
-                    {
-                        res.DirectionLimited = true;
-                        break;
-                    }
+                    // Reject any waypoint that zig-zags backward (> 110 deg) against previous internal canal progress!
                     if (wpCount > 0 && Vec3.Dot(stepDir, prevStep) < -0.35f) continue;
                     if (wpCount == 0) clean0 = kw;
                     else if (wpCount == 1) clean1 = kw;
@@ -519,12 +500,6 @@ namespace BetterPenetrationPro
                     else { a = k2; b = k3; c = k4; d = kPost; }
 
                     Vec3 pt = EvalCentripetalCatmullRom(a, b, c, d, lt);
-                    // Catmull-Rom can overshoot even with ordered knots.
-                    if (guard && !Advances(pt - prevPt))
-                    {
-                        pt = prevPt + canalDir * (Vec3.Distance(b, c) * spans / spineSamples);
-                        res.DirectionLimited = true;
-                    }
                     spineArcLen += Vec3.Distance(prevPt, pt);
                     polylineScratch[entryPolyIdx + j] = pt;
                     prevPt = pt;

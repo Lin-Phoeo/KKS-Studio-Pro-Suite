@@ -464,11 +464,18 @@ namespace BetterPenetrationPro
 
         private bool _propActiveSolveLastFrame;
         private readonly List<DynamicBone> _pausedPropShaftDbs = new List<DynamicBone>(8);
+        private readonly List<Behaviour> _pausedPropAnimators = new List<Behaviour>(4);
         private readonly HashSet<Transform> _propShaftBoneSet = new HashSet<Transform>();
+        private Transform _propBaseAnchor;
+        private Quaternion _propBaseAnchorRestLocalRot = Quaternion.identity;
+        private Quaternion _propBaseAnchorInvRestFrame = Quaternion.identity;
+        private Quaternion _propBaseAnchorSolvedWorldRot = Quaternion.identity;
+        private bool _propBaseAnchorSolved;
+        private bool _loggedPreRenderDiag;
         private float _tipLocalOffset;
         private bool _hasMeshTip;
 
-        public bool IsLockedShaftBone(Transform t) => t != null && _propShaftBoneSet.Contains(t);
+        public bool IsLockedShaftBone(Transform t) => t != null && (_propShaftBoneSet.Contains(t) || t == _propBaseAnchor);
         public bool OwnsDynamicBone(DynamicBone db) => IsActivelyControllingShaft && db != null && _pausedPropShaftDbs.Contains(db);
 
         public static ChaControl GetPropOwnerChara(OCIItem item)
@@ -746,7 +753,38 @@ namespace BetterPenetrationPro
             HasArticulatedShaft = _propShaftBones.Count >= 3;
             _tipLocalOffset = 0f;
             _hasMeshTip = false;
-            if (HasArticulatedShaft) MeasureSkinTip(root);
+            _propBaseAnchor = null;
+            _propBaseAnchorSolved = false;
+            _loggedPreRenderDiag = false;
+            if (HasArticulatedShaft)
+            {
+                MeasureSkinTip(root);
+                Transform pAnc = _propShaftBones[0].parent;
+                // Prefer outer rig wrapper (e.g. nice_cock_root_bro) when it is still strictly inside item root
+                // so legsCrease + shaftRoot + scrotum rotate seamlessly together with zero crease tearing!
+                if (pAnc != null && pAnc.parent != null && pAnc.parent != root && pAnc.parent.IsChildOf(root))
+                    pAnc = pAnc.parent;
+                if (pAnc != null && pAnc != root && pAnc.IsChildOf(root))
+                {
+                    _propBaseAnchor = pAnc;
+                    _propBaseAnchorRestLocalRot = pAnc.localRotation;
+                    Vector3 ancFwd = pAnc.InverseTransformDirection(_propShaftBones[1].position - _propShaftBones[0].position);
+                    ancFwd = ancFwd.sqrMagnitude > 1e-8f ? ancFwd.normalized : Vector3.forward;
+                    Vector3 ancUp = Vector3.ProjectOnPlane(Vector3.up, ancFwd);
+                    if (ancUp.sqrMagnitude < 1e-5f) ancUp = Vector3.ProjectOnPlane(Vector3.right, ancFwd);
+                    ancUp = ancUp.normalized;
+                    _propBaseAnchorInvRestFrame = Quaternion.Inverse(Quaternion.LookRotation(ancFwd, ancUp));
+                }
+                // Pause any Animator attached to the prop itself so Unity's animation clip never resets shaft bones every frame!
+                if (chosen.objectItem != null)
+                {
+                    foreach (var beh in chosen.objectItem.GetComponentsInChildren<Behaviour>(true))
+                    {
+                        if (beh != null && beh.enabled && beh.GetType().Name == "Animator")
+                        { beh.enabled = false; _pausedPropAnimators.Add(beh); }
+                    }
+                }
+            }
 
             // 2) Only pause DynamicBones whose m_Root actually intersects our discovered shaft chain
             //    (strictly preserving scrotum/testicles AND any unrelated attachment DynamicBones!).
@@ -921,76 +959,127 @@ namespace BetterPenetrationPro
             }
         }
 
-        private GameObject _gizmoRoot;
-        private LineRenderer _gizmoLine;
-        private Transform _gizmoBaseDot, _gizmoEntryDot;
-        private Material _gizmoLineMat, _gizmoBaseMat, _gizmoEntryMat;
-
-        private void EnsureGizmoObjects()
-        {
-            if (_gizmoRoot != null) return;
-            Shader sh = Shader.Find("Sprites/Default") ?? Shader.Find("Unlit/Color") ?? Shader.Find("Standard");
-            _gizmoRoot = new GameObject("BPPro_AimGizmo_Temp") { hideFlags = HideFlags.HideAndDontSave };
-
-            _gizmoLine = _gizmoRoot.AddComponent<LineRenderer>();
-            _gizmoLine.useWorldSpace = true;
-            _gizmoLine.startWidth = 0.0045f;
-            _gizmoLine.endWidth = 0.0030f;
-            _gizmoLine.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
-            _gizmoLine.receiveShadows = false;
-            _gizmoLineMat = new Material(sh) { hideFlags = HideFlags.HideAndDontSave, color = new Color(0.15f, 0.92f, 1.0f, 0.95f) };
-            _gizmoLine.material = _gizmoLineMat;
-
-            var bSphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
-            bSphere.name = "BPPro_GizmoBase"; bSphere.hideFlags = HideFlags.HideAndDontSave;
-            UnityEngine.Object.Destroy(bSphere.GetComponent<Collider>());
-            bSphere.transform.SetParent(_gizmoRoot.transform, false);
-            bSphere.transform.localScale = Vector3.one * 0.018f;
-            _gizmoBaseMat = new Material(sh) { hideFlags = HideFlags.HideAndDontSave, color = new Color(0.20f, 0.98f, 0.45f, 0.95f) };
-            bSphere.GetComponent<Renderer>().material = _gizmoBaseMat;
-            _gizmoBaseDot = bSphere.transform;
-
-            var eSphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
-            eSphere.name = "BPPro_GizmoEntry"; eSphere.hideFlags = HideFlags.HideAndDontSave;
-            UnityEngine.Object.Destroy(eSphere.GetComponent<Collider>());
-            eSphere.transform.SetParent(_gizmoRoot.transform, false);
-            eSphere.transform.localScale = Vector3.one * 0.022f;
-            _gizmoEntryMat = new Material(sh) { hideFlags = HideFlags.HideAndDontSave, color = new Color(1.0f, 0.28f, 0.68f, 0.95f) };
-            eSphere.GetComponent<Renderer>().material = _gizmoEntryMat;
-            _gizmoEntryDot = eSphere.transform;
-        }
+        private bool _gizmoHasData;
+        private Vector3 _gizmoBasePos, _gizmoEntryPos, _gizmoInnerPos;
+        private Texture2D _gizmoWhiteTex;
+        private GUIStyle _gizmoLabelStyle;
 
         private void DestroyAimGizmo()
         {
-            if (_gizmoRoot != null) UnityEngine.Object.Destroy(_gizmoRoot);
-            if (_gizmoLineMat != null) UnityEngine.Object.Destroy(_gizmoLineMat);
-            if (_gizmoBaseMat != null) UnityEngine.Object.Destroy(_gizmoBaseMat);
-            if (_gizmoEntryMat != null) UnityEngine.Object.Destroy(_gizmoEntryMat);
-            _gizmoRoot = null; _gizmoLine = null; _gizmoBaseDot = null; _gizmoEntryDot = null;
-            _gizmoLineMat = null; _gizmoBaseMat = null; _gizmoEntryMat = null;
+            _gizmoHasData = false;
+            if (_gizmoWhiteTex != null) { UnityEngine.Object.Destroy(_gizmoWhiteTex); _gizmoWhiteTex = null; }
         }
 
-        private void UpdateAimGizmo(Vector3 basePos, Vector3 entryPos, int jointCount)
+        private void UpdateAimGizmo(Vector3 basePos, Vector3 entryPos, Vector3 innerPos)
         {
-            if (!ShowAimGizmo) { if (_gizmoRoot != null) DestroyAimGizmo(); return; }
-            EnsureGizmoObjects();
-            if (_gizmoBaseDot != null) _gizmoBaseDot.position = basePos;
-            if (_gizmoEntryDot != null) _gizmoEntryDot.position = entryPos;
-            if (_gizmoLine != null)
+            if (!ShowAimGizmo) { _gizmoHasData = false; return; }
+            _gizmoBasePos = basePos;
+            _gizmoEntryPos = entryPos;
+            _gizmoInnerPos = innerPos;
+            _gizmoHasData = true;
+        }
+
+        private void EnsureGizmoUi()
+        {
+            if (_gizmoWhiteTex == null)
             {
-                if (jointCount >= 2 && _propJointPosScratch != null)
+                _gizmoWhiteTex = new Texture2D(1, 1, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave };
+                _gizmoWhiteTex.SetPixel(0, 0, Color.white);
+                _gizmoWhiteTex.Apply();
+            }
+            if (_gizmoLabelStyle == null)
+            {
+                _gizmoLabelStyle = new GUIStyle(GUI.skin.label)
                 {
-                    _gizmoLine.positionCount = jointCount;
-                    for (int i = 0; i < jointCount; i++)
-                        _gizmoLine.SetPosition(i, _propJointPosScratch[i]);
-                }
-                else
+                    fontSize = 12,
+                    fontStyle = FontStyle.Bold,
+                    normal = { textColor = Color.white }
+                };
+            }
+        }
+
+        private bool WorldToGui(Camera cam, Vector3 worldPos, out Vector2 guiPt)
+        {
+            Vector3 sp = cam.WorldToScreenPoint(worldPos);
+            if (sp.z <= 0.01f) { guiPt = Vector2.zero; return false; }
+            guiPt = new Vector2(sp.x, Screen.height - sp.y);
+            return true;
+        }
+
+        private void DrawGuiLine(Vector2 a, Vector2 b, Color col, float width)
+        {
+            Vector2 d = b - a;
+            float len = d.magnitude;
+            if (len < 1f) return;
+            float angle = Mathf.Atan2(d.y, d.x) * Mathf.Rad2Deg;
+            Matrix4x4 prevM = GUI.matrix;
+            Color prevC = GUI.color;
+            GUI.color = col;
+            GUIUtility.RotateAroundPivot(angle, a);
+            GUI.DrawTexture(new Rect(a.x, a.y - width * 0.5f, len, width), _gizmoWhiteTex);
+            GUI.matrix = prevM;
+            GUI.color = prevC;
+        }
+
+        private void DrawGuiDot(Vector2 pt, float radius, Color col, string label)
+        {
+            Color prevC = GUI.color;
+            GUI.color = Color.black;
+            GUI.DrawTexture(new Rect(pt.x - radius - 1.5f, pt.y - radius - 1.5f, (radius + 1.5f) * 2f, (radius + 1.5f) * 2f), _gizmoWhiteTex);
+            GUI.color = col;
+            GUI.DrawTexture(new Rect(pt.x - radius, pt.y - radius, radius * 2f, radius * 2f), _gizmoWhiteTex);
+            GUI.color = prevC;
+            if (!string.IsNullOrEmpty(label))
+            {
+                GUI.color = new Color(0f, 0f, 0f, 0.72f);
+                GUI.DrawTexture(new Rect(pt.x + radius + 3f, pt.y - 9f, label.Length * 9f + 12f, 18f), _gizmoWhiteTex);
+                GUI.color = Color.white;
+                GUI.Label(new Rect(pt.x + radius + 6f, pt.y - 10f, 260f, 20f), label, _gizmoLabelStyle);
+            }
+        }
+
+        /// <summary>
+        /// Always-on-top screen-space 3D Aim Gizmo rendered in OnGUI via Camera.WorldToScreenPoint.
+        /// 100% immune to body mesh occlusion and stripped Unity shaders!
+        /// </summary>
+        public void DrawAimGizmoOverlay()
+        {
+            if (!ShowAimGizmo || !_gizmoHasData || BoundPropItem == null) return;
+            Camera cam = Camera.main;
+            if (cam == null) return;
+            EnsureGizmoUi();
+
+            bool okBase = WorldToGui(cam, _gizmoBasePos, out Vector2 gBase);
+            bool okEntry = WorldToGui(cam, _gizmoEntryPos, out Vector2 gEntry);
+            bool okInner = WorldToGui(cam, _gizmoInnerPos, out Vector2 gInner);
+
+            if (okBase && okEntry)
+                DrawGuiLine(gBase, gEntry, new Color(1.0f, 0.92f, 0.20f, 0.85f), 2.0f);
+            if (okEntry && okInner)
+                DrawGuiLine(gEntry, gInner, new Color(1.0f, 0.55f, 0.15f, 0.90f), 2.5f);
+
+            // Draw actual live bone chain in bright cyan!
+            if (HasArticulatedShaft && _propShaftBones.Count >= 2)
+            {
+                Vector2 prev = Vector2.zero;
+                bool hasPrev = false;
+                for (int i = 0; i < _propShaftBones.Count; i++)
                 {
-                    _gizmoLine.positionCount = 2;
-                    _gizmoLine.SetPosition(0, basePos);
-                    _gizmoLine.SetPosition(1, entryPos);
+                    if (_propShaftBones[i] == null) continue;
+                    if (WorldToGui(cam, _propShaftBones[i].position, out Vector2 cur))
+                    {
+                        if (hasPrev) DrawGuiLine(prev, cur, new Color(0.10f, 0.95f, 1.0f, 0.95f), 3.5f);
+                        DrawGuiDot(cur, i == _propShaftBones.Count - 1 ? 4.5f : 2.5f, new Color(0.10f, 0.95f, 1.0f, 1f), i == _propShaftBones.Count - 1 ? "尖" : null);
+                        prev = cur;
+                        hasPrev = true;
+                    }
+                    else hasPrev = false;
                 }
             }
+
+            if (okBase) DrawGuiDot(gBase, 6f, new Color(0.20f, 0.98f, 0.45f, 1f), "根");
+            if (okInner) DrawGuiDot(gInner, 4.5f, new Color(1.0f, 0.55f, 0.15f, 1f), "内");
+            if (okEntry) DrawGuiDot(gEntry, 6.5f, new Color(1.0f, 0.25f, 0.68f, 1f), $"入({BoundPropTargetName} 距{BoundPropDistCm:F1}cm 深{BoundPropDepthCm:F1}cm)");
         }
 
         private void MeasureSkinTip(Transform root)
@@ -1031,6 +1120,7 @@ namespace BetterPenetrationPro
 
         private void RestoreShaftRestPose()
         {
+            if (_propBaseAnchor != null) _propBaseAnchor.localRotation = _propBaseAnchorRestLocalRot;
             for (int i = 0; i < _propShaftBones.Count; i++)
             {
                 var b = _propShaftBones[i];
@@ -1109,15 +1199,36 @@ namespace BetterPenetrationPro
                     var b0 = _propShaftBones[0];
                     if (b0 == null) { UnbindProp(); return; }
 
-                    // 1) Restore exact rest localPos & localScale BEFORE measuring live segment lengths so our own squish
-                    //    or SetPositionAndRotation never feeds back across frames (while honoring live KKPE/Wardrobe scale on parent/root!).
+                    // 1) Restore exact rest pose on anchor & shaft bones BEFORE measuring live segment lengths so nothing drifts across frames!
+                    if (_propBaseAnchor != null) _propBaseAnchor.localRotation = _propBaseAnchorRestLocalRot;
                     for (int i = 0; i < n; i++)
                     {
                         var bi = _propShaftBones[i];
                         if (bi == null) { UnbindProp(); return; }
                         if (i < _propShaftRestLocalPos.Count) bi.localPosition = _propShaftRestLocalPos[i];
+                        if (i < _propShaftRestLocalRot.Count) bi.localRotation = _propShaftRestLocalRot[i];
                         if (i < _propShaftRestLocalScale.Count) bi.localScale = _propShaftRestLocalScale[i];
                     }
+
+                    // 1b) Automatically orient base rig pivot (e.g. shaftRoot / ROOT) toward the partner with wearer's natural Up,
+                    //     so even props mounted at Rot=(0,0,0) on KKS's -90deg a_n_dan immediately swing forward/downward out of the belly
+                    //     with zero 180deg base pinching and zero manual "摆正" click required!
+                    if (_propBaseAnchor != null && !isSelfTarget)
+                    {
+                        Vector3 toEntryFromAnchor = entryPos - _propBaseAnchor.position;
+                        if (toEntryFromAnchor.sqrMagnitude > 1e-5f)
+                        {
+                            Vector3 anchorUp = owner != null ? owner.transform.up : Vector3.up;
+                            Vector3 aimDir = toEntryFromAnchor.normalized;
+                            if (Mathf.Abs(Vector3.Dot(aimDir, anchorUp)) > 0.96f)
+                                anchorUp = owner != null ? owner.transform.forward : Vector3.forward;
+                            _propBaseAnchorSolvedWorldRot = Quaternion.LookRotation(aimDir, anchorUp) * _propBaseAnchorInvRestFrame;
+                            _propBaseAnchor.rotation = _propBaseAnchorSolvedWorldRot;
+                            _propBaseAnchorSolved = true;
+                        }
+                        else _propBaseAnchorSolved = false;
+                    }
+                    else _propBaseAnchorSolved = false;
 
                     // Compute true rest world segment lengths in neutral pose (immune to non-uniform parent scale shear!)
                     Quaternion baseRestWorld = (b0.parent != null ? b0.parent.rotation : Quaternion.identity) * _propShaftRestLocalRot[0];
@@ -1258,7 +1369,7 @@ namespace BetterPenetrationPro
             UpdateAimGizmo(
                 (HasArticulatedShaft && _propShaftBones.Count > 0 && _propShaftBones[0] != null) ? _propShaftBones[0].position : root.position,
                 entryPos,
-                (HasArticulatedShaft && AutoAimBoundProp) ? _propShaftBones.Count : 0);
+                targetInner.position);
 
             float dt = Mathf.Clamp(Time.deltaTime, 0.001f, 0.05f);
             float rawVel = (solvedDepthMeters - _propPrevDepth) / dt;
@@ -1310,12 +1421,47 @@ namespace BetterPenetrationPro
             _propInnerPelvis = _propWaist02 = _propWaistFront = _propWaistBack = _propSpine01 = _propInnerHead = _propNeck = _propSpine03 = null;
         }
 
+        public void EnforceBeforeRender(Action<string> warnLog = null)
+        {
+            if (!IsActivelyControllingShaft || _propShaftBones.Count < 3 || _propJointPosScratch == null) return;
+            int n = _propShaftBones.Count;
+            if (!_loggedPreRenderDiag)
+            {
+                _loggedPreRenderDiag = true;
+                var b0 = _propShaftBones[0];
+                var bLast = _propShaftBones[n - 1];
+                Vector3 expected0 = _propJointPosScratch[0];
+                Vector3 expectedLast = _propJointPosScratch[n - 1];
+                float d0 = Vector3.Distance(b0.position, expected0) * 100f;
+                float dL = Vector3.Distance(bLast.position, expectedLast) * 100f;
+                var comps = BoundPropItem?.objectItem != null
+                    ? string.Join(",", BoundPropItem.objectItem.GetComponentsInChildren<Behaviour>(true).Where(c => c != null && c.enabled).Select(c => $"{c.GetType().Name}@{c.gameObject.name}").Distinct().Take(12).ToArray())
+                    : "none";
+                string msg = $"[BPPro-PreCullDiag] prop={BoundPropName} b0={b0.name} actual={b0.position:F3} expected={expected0:F3} drift0={d0:F2}cm | bLast={bLast.name} actual={bLast.position:F3} expected={expectedLast:F3} driftL={dL:F2}cm | entry={_gizmoEntryPos:F3} | enabled=[{comps}]";
+                if (warnLog != null) warnLog(msg); else Debug.LogWarning(msg);
+            }
+
+            if (_propBaseAnchor != null && _propBaseAnchorSolved)
+                _propBaseAnchor.rotation = _propBaseAnchorSolvedWorldRot;
+            for (int i = 0; i < n; i++)
+            {
+                var b = _propShaftBones[i];
+                if (b == null) continue;
+                float prevW = (i == 0) ? 1f : _propDesiredScaleScratch[i - 1];
+                float localFactor = _propDesiredScaleScratch[i] / Mathf.Max(0.05f, prevW);
+                if (i < _propShaftRestLocalScale.Count)
+                    b.localScale = _propShaftRestLocalScale[i] * localFactor;
+                b.SetPositionAndRotation(_propJointPosScratch[i], _propWorldRotScratch[i]);
+            }
+        }
+
         public void UnbindProp()
         {
             DestroyAimGizmo();
             DetachPropCollidersFromFemale();
 
-            // Losslessly restore shaft bone rest poses & scales!
+            // Losslessly restore base anchor & shaft bone rest poses & scales!
+            if (_propBaseAnchor != null) { _propBaseAnchor.localRotation = _propBaseAnchorRestLocalRot; _propBaseAnchor = null; }
             for (int i = 0; i < _propShaftBones.Count; i++)
             {
                 var b = _propShaftBones[i];
@@ -1334,6 +1480,11 @@ namespace BetterPenetrationPro
             for (int i = 0; i < _pausedPropShaftDbs.Count; i++)
                 if (_pausedPropShaftDbs[i] != null) _pausedPropShaftDbs[i].enabled = true;
             _pausedPropShaftDbs.Clear();
+            for (int i = 0; i < _pausedPropAnimators.Count; i++)
+                if (_pausedPropAnimators[i] != null) _pausedPropAnimators[i].enabled = true;
+            _pausedPropAnimators.Clear();
+            _propBaseAnchorSolved = false;
+            _loggedPreRenderDiag = false;
             for (int i = 0; i < _propColliderHosts.Count; i++)
                 if (_propColliderHosts[i] != null) UnityEngine.Object.Destroy(_propColliderHosts[i]);
             _propColliderHosts.Clear(); _propColliders.Clear();

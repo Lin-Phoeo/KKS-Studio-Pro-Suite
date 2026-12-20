@@ -1,0 +1,6 @@
+<Project>
+  <PropertyGroup>
+    <!-- Override on CLI: dotnet build -p:KksGameDir="C:\Games\Koikatsu Sunshine" -->
+    <KksGameDir Condition="'$(KksGameDir)' == ''">D:\Koikatsu Sunshine</KksGameDir>
+  </PropertyGroup>
+</Project>

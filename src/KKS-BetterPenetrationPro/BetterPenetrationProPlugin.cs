@@ -64,7 +64,7 @@ namespace BetterPenetrationPro
     /// KKS BetterPenetration Pro v6.6.0
     /// Clean 3-Tier Studio Architecture: [① 基础交互 (裸装干净)] · [② 扩展玩法 (避孕套/飞机杯/外挂C1曲线)] · [③ 预设工坊 (自定义+A/B对比)]
     /// </summary>
-    [BepInPlugin("org.claude.kks.bp.pro", "真实交互物理引擎 · BetterPenetration Pro", "6.6.0")]
+    [BepInPlugin("org.claude.kks.bp.pro", "真实交互物理引擎 · BetterPenetration Pro", "6.7.0")]
     [BepInDependency("animal42069.KKSbetterpenetration", BepInDependency.DependencyFlags.SoftDependency)]
     [BepInDependency("marco.kkapi", BepInDependency.DependencyFlags.SoftDependency)]
     public class BetterPenetrationProPlugin : BaseUnityPlugin
@@ -198,7 +198,7 @@ namespace BetterPenetrationPro
                     _fiFkTargetGo = AccessTools.Field(tiType, "gameObject");
                     _miFkTargetUpdate = AccessTools.Method(tiType, "Update");
                 }
-                if (fkLate != null)
+                if (fkLate != null && _fiFkListBones != null && _fiFkTargetGo != null && _miFkTargetUpdate != null)
                     _harmony.Patch(fkLate, prefix: new HarmonyMethod(AccessTools.Method(typeof(BetterPenetrationProPlugin), nameof(ItemFKCtrlLateUpdatePrefix))));
             }
             catch (Exception ex) { Logger.LogWarning("ItemFKCtrl patch skipped: " + ex.Message); }
@@ -690,7 +690,7 @@ namespace BetterPenetrationPro
             GUILayout.BeginHorizontal();
             GUILayout.Label("◆ BetterPenetration Pro", ModernUiStyle.HeaderTitle);
             GUILayout.FlexibleSpace();
-            GUILayout.Label("v6.6", ModernUiStyle.LabelSub, GUILayout.Width(30f));
+            GUILayout.Label("v6.7", ModernUiStyle.LabelSub, GUILayout.Width(30f));
             if (GUILayout.Button("收起", ModernUiStyle.BtnDefault, GUILayout.Width(48f), GUILayout.Height(24f))) _showPanel = false;
             GUILayout.EndHorizontal();
 
@@ -1128,6 +1128,16 @@ namespace BetterPenetrationPro
             if (ToyEngine.HasArticulatedShaft && ToyEngine.AutoAimBoundProp && ToyEngine.BoundPropTargetMode > 0)
             {
                 GUILayout.Space(4f);
+                ToyEngine.EnableInternalSquish = ModernUiStyle.DrawToggleSwitch(
+                    "防穿背/防穿腰躯干包络保护（推荐常开）",
+                    "自动沿受方真实脊柱曲线导向，超长阳具在体内弹性压缩，杜绝捅穿后背、侧腰或后脑勺。",
+                    ToyEngine.EnableInternalSquish);
+                if (ToyEngine.EnableInternalSquish)
+                {
+                    ToyEngine.PropMaxDepthRatio = ModernUiStyle.DrawModernSlider(
+                        "最大体内安全深度上限", "基于受方真实骨盆到肋下骨架自动换算，85% 兼顾深插与零穿模。",
+                        ToyEngine.PropMaxDepthRatio, 0.45f, 1.00f, $"{Mathf.RoundToInt(ToyEngine.PropMaxDepthRatio * 100)}%", 0.85f);
+                }
                 ToyEngine.PropBendSmoothness = ModernUiStyle.DrawModernSlider(
                     "弯曲弧度柔和度", "0% 偏直插，65% 自然生理弧度，100% 大弧度绕弯。",
                     ToyEngine.PropBendSmoothness, 0.0f, 1.0f, $"{Mathf.RoundToInt(ToyEngine.PropBendSmoothness * 100)}%", 0.65f);
@@ -1141,7 +1151,7 @@ namespace BetterPenetrationPro
                         ToyEngine.PropSelfLoopRadiusCm, 4.0f, 16.0f, $"{ToyEngine.PropSelfLoopRadiusCm:F1} cm", 7.5f);
                 }
                 GUILayout.Label(
-                    $"曲线诊断：{ToyEngine.BoundPropBoneCount} 节软骨 · 有效总长 {ToyEngine.BoundPropTotalLenCm:F1}cm · 距入口 {ToyEngine.BoundPropDistCm:F1}cm · {ToyEngine.BoundPropModeTag}",
+                    $"曲线诊断：{ToyEngine.BoundPropBoneCount} 节软骨 · 有效总长 {ToyEngine.BoundPropTotalLenCm:F1}cm · 距入口 {ToyEngine.BoundPropDistCm:F1}cm · 体内倍率 {Mathf.RoundToInt(ToyEngine.BoundPropSquishPct)}% · {ToyEngine.BoundPropModeTag}",
                     ModernUiStyle.LabelSub);
             }
         }
@@ -1381,16 +1391,17 @@ namespace BetterPenetrationPro
             if (eng == null || __instance != eng.BoundPropFkCtrl || !eng.IsActivelyControllingShaft)
                 return true;
             if (_fiFkListBones == null || _fiFkTargetGo == null || _miFkTargetUpdate == null)
-                return false;
+                return true; // fail-open: never swallow FK if reflection is unavailable!
             var list = _fiFkListBones.GetValue(__instance) as IList;
-            if (list == null) return false;
+            if (list == null) return true;
             for (int i = 0; i < list.Count; i++)
             {
                 var ti = list[i];
                 if (ti == null) continue;
                 var go = _fiFkTargetGo.GetValue(ti) as GameObject;
-                if (go != null && eng.IsLockedShaftBone(go.transform)) continue;
-                _miFkTargetUpdate.Invoke(ti, null);
+                if (go == null) continue; // skip destroyed Unity GameObjects safely
+                if (eng.IsLockedShaftBone(go.transform)) continue;
+                try { _miFkTargetUpdate.Invoke(ti, null); } catch { }
             }
             return false;
         }

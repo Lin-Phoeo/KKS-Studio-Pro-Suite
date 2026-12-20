@@ -6,9 +6,9 @@ using UnityEngine;
 namespace BetterPenetrationPro
 {
     /// <summary>
-    /// Pure-math, zero-allocation C1-continuous Cubic Bezier + exact chord-marching
-    /// multi-bone penetration curve solver with twist-free parallel transport (Bishop frame).
-    /// Supports both normal partner penetration (any approach angle) and 180-degree self-penetration U-loops.
+    /// Pure-math, zero-allocation C1-continuous Cubic Bezier + anatomical spine-following Catmull-Rom
+    /// internal canal + exact chord-marching + anti-poke-out elastic squish + twist-free parallel transport (Bishop frame).
+    /// Supports normal partner penetration (any 3D angle, including forward-bent torsos) and 180-deg self-penetration U-loops.
     /// </summary>
     public static class PenetrationCurveSolver
     {
@@ -152,9 +152,13 @@ namespace BetterPenetrationPro
             public Vec3 BaseUp;
             public Vec3 EntryPos;
             public Vec3 CanalDir;
-            public float BendSmoothness;   // 0..1, default 0.65
+            public float BendSmoothness;     // 0..1, default 0.65
             public bool IsSelfTarget;
-            public float SelfLoopRadius;   // meters, default 0.075
+            public float SelfLoopRadius;     // meters, default 0.075
+            public bool EnableInternalSquish;// prevent long props from poking out of bent backs/bellies!
+            public float MaxInternalDepth;   // optional hard anatomical cavity cap in meters (<=0 = auto from waypoints)
+            public Vec3[] CanalWaypoints;    // optional live torso spine waypoints after EntryPos (e.g. waist01, waist02, spine01, spine02)
+            public int CanalWaypointCount;   // 0..4
         }
 
         public struct SolveOutput
@@ -162,6 +166,8 @@ namespace BetterPenetrationPro
             public float TotalLength;
             public float DistToEntry;
             public float CurveLengthToEntry;
+            public float SafeCanalLimit;
+            public float InternalSquishRatio; // 1.0 = uncompressed, <1.0 = elastically compressed inside torso
             public float DepthMeters;
             public bool ReachedCanal;
             public bool UsedSelfLoop;
@@ -171,16 +177,13 @@ namespace BetterPenetrationPro
         }
 
         public const int BezierSteps = 48;
-        public const int CanalSteps = 16;
-        public const int PolylineCapacity = BezierSteps + CanalSteps + 1;
+        public const int CanalSteps = 32;
+        public const int PolylineCapacity = BezierSteps + CanalSteps + 2;
 
         public static float Clamp(float v, float min, float max) => v < min ? min : (v > max ? max : v);
         public static float Clamp01(float v) => v < 0f ? 0f : (v > 1f ? 1f : v);
         public static float Lerp(float a, float b, float t) => a + (b - a) * t;
 
-        /// <summary>
-        /// Numerically safe spherical interpolation between two unit vectors, with fallback bend axis for 180-deg antiparallel vectors.
-        /// </summary>
         public static Vec3 SlerpUnit(Vec3 a, Vec3 b, float t, Vec3 fallbackAxis)
         {
             t = Clamp01(t);
@@ -206,8 +209,7 @@ namespace BetterPenetrationPro
                 axis = Vec3.Cross(a, b).Normalized;
             }
 
-            float ang = theta * t;
-            return RotateAroundAxis(a, axis, ang).Normalized;
+            return RotateAroundAxis(a, axis, theta * t).Normalized;
         }
 
         public static Vec3 RotateAroundAxis(Vec3 v, Vec3 unitAxis, float radians)
@@ -228,28 +230,18 @@ namespace BetterPenetrationPro
             return u.Normalized;
         }
 
-        /// <summary>
-        /// Twist-free parallel transport (Bishop frame) of normal up-vector from prevDir to nextDir.
-        /// </summary>
         public static Vec3 TransportUp(Vec3 prevDir, Vec3 nextDir, Vec3 prevUp)
         {
             prevDir = prevDir.Normalized;
             nextDir = nextDir.Normalized;
             float d = Clamp(Vec3.Dot(prevDir, nextDir), -1f, 1f);
             Vec3 curUp;
-            if (d > 0.99999f)
-            {
-                curUp = prevUp;
-            }
-            else if (d < -0.99999f)
-            {
-                curUp = -prevUp;
-            }
+            if (d > 0.99999f) curUp = prevUp;
+            else if (d < -0.99999f) curUp = -prevUp;
             else
             {
                 Vec3 axis = Vec3.Cross(prevDir, nextDir).Normalized;
-                float theta = (float)Math.Acos(d);
-                curUp = RotateAroundAxis(prevUp, axis, theta);
+                curUp = RotateAroundAxis(prevUp, axis, (float)Math.Acos(d));
             }
             return OrthogonalizeUp(nextDir, curUp);
         }
@@ -263,19 +255,48 @@ namespace BetterPenetrationPro
         }
 
         /// <summary>
-        /// Solves exact joint positions and twist-free world rotations for an N-bone articulated shaft
-        /// with arbitrary per-segment rigid lengths and arbitrary local bone rest orientations.
+        /// True Centripetal Catmull-Rom (alpha = 0.5, Barry-Goldman algorithm):
+        /// mathematically guaranteed zero cusps, zero self-intersections, and zero backward overshoot
+        /// even with wildly uneven bone spacing (unlike uniform Catmull-Rom!).
+        /// </summary>
+        private static Vec3 EvalCentripetalCatmullRom(Vec3 p0, Vec3 p1, Vec3 p2, Vec3 p3, float u)
+        {
+            u = Clamp01(u);
+            float d01 = (float)Math.Pow(Math.Max(1e-6f, Vec3.Distance(p0, p1)), 0.5f);
+            float d12 = (float)Math.Pow(Math.Max(1e-6f, Vec3.Distance(p1, p2)), 0.5f);
+            float d23 = (float)Math.Pow(Math.Max(1e-6f, Vec3.Distance(p2, p3)), 0.5f);
+
+            float t0 = 0f;
+            float t1 = t0 + d01;
+            float t2 = t1 + d12;
+            float t3 = t2 + d23;
+            float t = Lerp(t1, t2, u);
+
+            Vec3 A1 = p0 * ((t1 - t) / (t1 - t0)) + p1 * ((t - t0) / (t1 - t0));
+            Vec3 A2 = p1 * ((t2 - t) / (t2 - t1)) + p2 * ((t - t1) / (t2 - t1));
+            Vec3 A3 = p2 * ((t3 - t) / (t3 - t2)) + p3 * ((t - t2) / (t3 - t2));
+
+            Vec3 B1 = A1 * ((t2 - t) / (t2 - t0)) + A2 * ((t - t0) / (t2 - t0));
+            Vec3 B2 = A2 * ((t3 - t) / (t3 - t1)) + A3 * ((t - t1) / (t3 - t1));
+
+            return B1 * ((t2 - t) / (t2 - t1)) + B2 * ((t - t1) / (t2 - t1));
+        }
+
+        /// <summary>
+        /// Solves exact joint positions, twist-free world rotations, and optional anti-poke-out internal bone scale factors
+        /// for an N-bone articulated shaft following both external C1 Bezier and anatomical spine-guided internal canal.
         /// </summary>
         public static SolveOutput SolveChain(
             in SolveParams p,
-            float[] segLens,             // length N-1
-            Quat[] invRestFrameRots,     // length N
-            int boneCount,               // N >= 2
-            Vec3[] polylineScratch,      // length >= PolylineCapacity
-            Vec3[] outJointPos,          // length >= N
-            Quat[] outWorldRot)          // length >= N
+            float[] segLens,                  // length N-1 (uncompressed world lengths)
+            Quat[] invRestFrameRots,          // length N
+            int boneCount,                    // N >= 2
+            Vec3[] polylineScratch,           // length >= PolylineCapacity
+            Vec3[] outJointPos,               // length >= N
+            Quat[] outWorldRot,               // length >= N
+            float[] outDesiredWorldScale = null) // optional length >= N (1.0 outside, <=1.0 inside when anti-poke-out squishes!)
         {
-            var res = new SolveOutput();
+            var res = new SolveOutput { InternalSquishRatio = 1f };
             if (boneCount < 2 || segLens == null || invRestFrameRots == null ||
                 polylineScratch == null || polylineScratch.Length < PolylineCapacity ||
                 outJointPos == null || outJointPos.Length < boneCount ||
@@ -285,7 +306,13 @@ namespace BetterPenetrationPro
             }
 
             float totalLen = 0f;
-            for (int i = 0; i < boneCount - 1; i++) totalLen += Math.Max(0.0005f, segLens[i]);
+            float maxSeg = 0.045f;
+            for (int i = 0; i < boneCount - 1; i++)
+            {
+                float sl = Math.Max(0.0005f, segLens[i]);
+                totalLen += sl;
+                if (sl > maxSeg) maxSeg = sl;
+            }
             res.TotalLength = totalLen;
 
             Vec3 p0 = p.BasePos;
@@ -298,9 +325,7 @@ namespace BetterPenetrationPro
             float dist = Vec3.Distance(p0, entryPos);
             res.DistToEntry = dist;
 
-            // 1. Build C1-continuous Cubic Bezier (P0 -> E_pre) + straight lead-in & internal canal (E_pre -> E -> E + C * ext)
-            // Using a short coaxial lead-in collar E_pre = E - canalDir * collar guarantees that even rigid 4-5cm bone chords
-            // pass DEAD-CENTER through the orifice E (< 1mm error) without corner-cutting on sharp or 180-deg bends!
+            // 1. Build C1-continuous Cubic Bezier (P0 -> E_pre) + coaxial lead-in (E_pre -> E)
             Vec3 p1, p2, bezierEnd;
             bool useSelfLoop = p.IsSelfTarget && dist < totalLen * 0.65f;
             res.UsedSelfLoop = useSelfLoop;
@@ -308,14 +333,13 @@ namespace BetterPenetrationPro
             float collar = 0f;
             if (useSelfLoop)
             {
-                // Teardrop U-loop: exit cleanly forward out of the groin, sweep beneath entrance,
-                // then align coaxially at E_pre before entering straight along +canalDir!
                 Vec3 outward = baseFwd - canalDir * Vec3.Dot(baseFwd, canalDir);
                 if (outward.SqrMagnitude < 1e-4f)
                 {
                     Vec3 fromE = p0 - entryPos;
                     outward = fromE - canalDir * Vec3.Dot(fromE, canalDir);
-                    if (outward.SqrMagnitude < 1e-4f) outward = new Vec3(0f, 0f, 1f);
+                    // Pose-invariant fallback using character-local baseUp (never hardcoded world +Z!)
+                    if (outward.SqrMagnitude < 1e-4f) outward = OrthogonalizeUp(canalDir, baseUp);
                 }
                 outward = outward.Normalized;
 
@@ -339,15 +363,11 @@ namespace BetterPenetrationPro
             {
                 Vec3 toE = (entryPos - p0) / dist;
 
-                // Entry alignment ramps smoothly to 1.0 when within penetration reach, fades to 0 when far away
                 float entryAlign = Clamp01((totalLen * 1.45f - dist) / Math.Max(0.02f, totalLen * 0.50f));
                 float alignWeight = entryAlign;
 
-                // Coaxial lead-in collar outside orifice: matches ~1 bone segment on steep approaches so rigid chords stay coaxial at E!
                 float turnAngle = (float)Math.Acos(Clamp(Vec3.Dot(toE, canalDir), -1f, 1f));
                 float collarNeed = Clamp01((turnAngle - 0.15f) / 1.05f) * entryAlign;
-                float maxSeg = 0.045f;
-                for (int si = 0; si < boneCount - 1; si++) if (segLens[si] > maxSeg) maxSeg = segLens[si];
                 collar = Math.Min(maxSeg * 0.92f, dist * 0.44f) * collarNeed * Lerp(0.70f, 1.0f, bend);
                 bezierEnd = entryPos - canalDir * collar;
 
@@ -355,12 +375,9 @@ namespace BetterPenetrationPro
                 float bezDist = toBezEnd.Magnitude;
                 Vec3 toEndDir = bezDist > 1e-4f ? (toBezEnd / bezDist) : toE;
 
-                // Start tangent: gently respects natural crotch forward when facing partner, yields cleanly otherwise
                 float baseDot = Vec3.Dot(baseFwd, toEndDir);
                 float baseInfluence = 0.34f * bend * Clamp01((baseDot + 0.35f) / 1.35f);
                 Vec3 t0 = SlerpUnit(toEndDir, baseFwd, baseInfluence, baseUp);
-
-                // Arrival tangent at E_pre: matches canalDir cleanly so E_pre -> E -> inner is 100% coaxial & C1-continuous!
                 Vec3 t1 = SlerpUnit(toEndDir, canalDir, alignWeight, baseUp);
 
                 float h0 = bezDist * Lerp(0.28f, 0.42f, bend) * bend;
@@ -401,41 +418,160 @@ namespace BetterPenetrationPro
                     polylineScratch[k] = pt;
                 }
             }
-            res.CurveLengthToEntry = curveArcLen + collar;
+            float totalCurveToEntry = curveArcLen + collar;
+            res.CurveLengthToEntry = totalCurveToEntry;
 
-            // Sample coaxial lead-in + internal straight canal (bezierEnd -> entryPos -> entryPos + canalDir * ext)
-            float canalExtend = totalLen * 1.30f + 0.12f;
+            int entryPolyIdx = BezierSteps;
             if (collar > 1e-4f)
             {
-                // Index BezierSteps+1 is EXACTLY entryPos, remaining steps extend straight along canalDir!
-                polylineScratch[BezierSteps + 1] = entryPos;
-                int remain = CanalSteps - 1;
-                for (int j = 1; j <= remain; j++)
+                entryPolyIdx = BezierSteps + 1;
+                polylineScratch[entryPolyIdx] = entryPos;
+            }
+
+            // 2. Build Anatomical Spine-Guided Internal Canal (Centripetal Catmull-Rom, alpha=0.5, merging coincident knots)
+            int maxPolyIdx = entryPolyIdx + CanalSteps;
+            float safeCanalLimit = p.MaxInternalDepth;
+
+            // Filter out near-coincident waypoints (< 5mm) to prevent degenerate tangents
+            Vec3 clean0 = default, clean1 = default, clean2 = default, clean3 = default;
+            int wpCount = 0;
+            if (p.CanalWaypoints != null && p.CanalWaypointCount > 0)
+            {
+                int rawN = Math.Min(4, p.CanalWaypointCount);
+                Vec3 prevK = entryPos;
+                for (int w = 0; w < rawN; w++)
                 {
-                    float frac = (float)j / remain;
-                    polylineScratch[BezierSteps + 1 + j] = entryPos + canalDir * (canalExtend * frac);
+                    Vec3 kw = p.CanalWaypoints[w];
+                    if (Vec3.Distance(prevK, kw) < 0.005f) continue;
+                    if (wpCount == 0) clean0 = kw;
+                    else if (wpCount == 1) clean1 = kw;
+                    else if (wpCount == 2) clean2 = kw;
+                    else clean3 = kw;
+                    wpCount++;
+                    prevK = kw;
                 }
+            }
+
+            if (wpCount >= 2)
+            {
+                int knotCount = wpCount + 1;
+                Vec3 k0 = entryPos;
+                Vec3 k1 = clean0;
+                Vec3 k2 = clean1;
+                Vec3 k3 = wpCount >= 3 ? clean2 : (k2 + (k2 - k1));
+                Vec3 k4 = wpCount >= 4 ? clean3 : (k3 + (k3 - k2));
+
+                float seg0Len = Math.Max(0.02f, Vec3.Distance(k0, k1));
+                Vec3 kPre = k0 - canalDir * seg0Len;
+                Vec3 lastDir = (wpCount >= 4 ? (k4 - k3) : (wpCount == 3 ? (k3 - k2) : (k2 - k1))).Normalized;
+                Vec3 kPost = (wpCount >= 4 ? k4 : (wpCount == 3 ? k3 : k2)) + lastDir * 0.08f;
+
+                float spineArcLen = 0f;
+                int spineSamples = CanalSteps - 4;
+                int spans = knotCount - 1;
+                Vec3 prevPt = entryPos;
+                for (int j = 1; j <= spineSamples; j++)
+                {
+                    float u = (float)j / spineSamples * spans;
+                    int spIdx = Math.Min(spans - 1, (int)u);
+                    float lt = u - spIdx;
+                    Vec3 a, b, c, d;
+                    if (spIdx == 0) { a = kPre; b = k0; c = k1; d = k2; }
+                    else if (spIdx == 1) { a = k0; b = k1; c = k2; d = (knotCount > 3 ? k3 : kPost); }
+                    else if (spIdx == 2) { a = k1; b = k2; c = k3; d = (knotCount > 4 ? k4 : kPost); }
+                    else { a = k2; b = k3; c = k4; d = kPost; }
+
+                    Vec3 pt = EvalCentripetalCatmullRom(a, b, c, d, lt);
+                    spineArcLen += Vec3.Distance(prevPt, pt);
+                    polylineScratch[entryPolyIdx + j] = pt;
+                    prevPt = pt;
+                }
+
+                float extraExt = Math.Max(0.15f, totalLen);
+                int tailSteps = CanalSteps - spineSamples;
+                for (int t = 1; t <= tailSteps; t++)
+                {
+                    float frac = (float)t / tailSteps;
+                    polylineScratch[entryPolyIdx + spineSamples + t] = prevPt + lastDir * (extraExt * frac);
+                }
+
+                if (safeCanalLimit <= 0.001f)
+                    safeCanalLimit = Math.Max(0.06f, spineArcLen - 0.025f);
             }
             else
             {
+                float canalExtend = totalLen * 1.30f + 0.12f;
                 for (int j = 1; j <= CanalSteps; j++)
                 {
                     float frac = (float)j / CanalSteps;
-                    polylineScratch[BezierSteps + j] = entryPos + canalDir * (canalExtend * frac);
+                    polylineScratch[entryPolyIdx + j] = entryPos + canalDir * (canalExtend * frac);
                 }
+                if (safeCanalLimit <= 0.001f)
+                    safeCanalLimit = 0.18f;
             }
-            int entryPolyIdx = collar > 1e-4f ? (BezierSteps + 1) : BezierSteps;
+            res.SafeCanalLimit = safeCanalLimit;
 
-            // 2. Exact Chord-Marching: place every joint strictly on the curve at exact rigid segment length!
-            int maxPolyIdx = BezierSteps + CanalSteps;
+            // 3. Hard-Enforced Anti-Poke-Out Elastic Squish:
+            // Compute exact inside length (including any segment straddling E AND glans tip!) and enforce
+            // strict containment <= safeCanalLimit (no 0.42 artificial floor breaking extreme 40cm props!).
+            float glansExtraBase = segLens[boneCount - 2] * 0.45f;
+            float wantInsideLen = (totalLen + glansExtraBase) - totalCurveToEntry;
+            float squishRatio = 1f;
+            if (p.EnableInternalSquish && wantInsideLen > safeCanalLimit && safeCanalLimit > 0.03f)
+            {
+                squishRatio = Clamp(safeCanalLimit / wantInsideLen, 0.18f, 1.0f);
+            }
+            res.InternalSquishRatio = squishRatio;
+
+            // 4. Exact Chord-Marching with strict per-segment remaining-safe-arc enforcement inside canal!
             outJointPos[0] = p0;
             int curPolyIdx = 0;
+            float usedInsideArc = 0f;
+            if (outDesiredWorldScale != null && outDesiredWorldScale.Length >= boneCount)
+                for (int i = 0; i < boneCount; i++) outDesiredWorldScale[i] = 1f;
 
             for (int i = 0; i < boneCount - 1; i++)
             {
-                float segL = Math.Max(0.0005f, segLens[i]);
+                float baseSegL = Math.Max(0.0005f, segLens[i]);
+                float segScale = 1f;
+
+                if (p.EnableInternalSquish && squishRatio < 0.999f)
+                {
+                    if (curPolyIdx >= entryPolyIdx)
+                    {
+                        segScale = squishRatio;
+                    }
+                    else
+                    {
+                        // Handle segment straddling the entrance: scale down smoothly proportional to its inside portion!
+                        float distToEntryFromOrigin = Vec3.Distance(outJointPos[i], entryPos);
+                        if (distToEntryFromOrigin < baseSegL)
+                        {
+                            float insidePortion = baseSegL - distToEntryFromOrigin;
+                            float effectiveLen = distToEntryFromOrigin + insidePortion * squishRatio;
+                            segScale = Clamp(effectiveLen / baseSegL, 0.18f, 1.0f);
+                        }
+                    }
+
+                    // Strict hard-cap against remaining safe torso arc (reserving space for glans tip!)
+                    if (curPolyIdx >= entryPolyIdx)
+                    {
+                        float glansReserve = glansExtraBase * squishRatio;
+                        float remSafe = Math.Max(0.002f, safeCanalLimit - glansReserve - usedInsideArc);
+                        int remSegs = (boneCount - 1) - i;
+                        float maxAllowedThisSeg = remSafe / Math.Max(1, remSegs) * 1.05f;
+                        if (baseSegL * segScale > maxAllowedThisSeg)
+                            segScale = Clamp(maxAllowedThisSeg / baseSegL, 0.12f, segScale);
+                    }
+                }
+
+                if (outDesiredWorldScale != null && outDesiredWorldScale.Length >= boneCount)
+                    outDesiredWorldScale[i] = segScale;
+
+                float segL = Math.Max(0.0005f, baseSegL * segScale);
                 Vec3 origin = outJointPos[i];
                 bool placed = false;
+                int prevPolyIdx = curPolyIdx;
 
                 for (int j = curPolyIdx; j < maxPolyIdx; j++)
                 {
@@ -468,12 +604,21 @@ namespace BetterPenetrationPro
 
                 if (!placed)
                 {
-                    outJointPos[i + 1] = origin + canalDir * segL;
+                    Vec3 endDir = (polylineScratch[maxPolyIdx] - polylineScratch[maxPolyIdx - 1]).Normalized;
+                    outJointPos[i + 1] = origin + endDir * segL;
                     curPolyIdx = maxPolyIdx;
                 }
-            }
 
-            // 3. Twist-free parallel transport (Bishop frame) + universal rest-frame bone rotation!
+                if (curPolyIdx >= entryPolyIdx)
+                {
+                    if (prevPolyIdx >= entryPolyIdx) usedInsideArc += Vec3.Distance(origin, outJointPos[i + 1]);
+                    else usedInsideArc += Vec3.Distance(entryPos, outJointPos[i + 1]);
+                }
+            }
+            if (outDesiredWorldScale != null && outDesiredWorldScale.Length >= boneCount)
+                outDesiredWorldScale[boneCount - 1] = (curPolyIdx >= entryPolyIdx) ? outDesiredWorldScale[boneCount - 2] : 1f;
+
+            // 5. Twist-free parallel transport (Bishop frame) + universal rest-frame bone rotation!
             Vec3 prevDir = baseFwd;
             Vec3 prevUp = baseUp;
 
@@ -486,21 +631,23 @@ namespace BetterPenetrationPro
                 prevDir = dir;
                 prevUp = curUp;
             }
-            // Tip bone follows final segment tangent smoothly (glans alignment!)
             outWorldRot[boneCount - 1] = Quat.LookRotation(prevDir, prevUp) * invRestFrameRots[boneCount - 1];
             res.TipDir = prevDir;
 
-            // 4. Exact Penetration Depth along internal canal (glans mesh extends ~45% of last segment past tip bone!)
-            float glansExtra = segLens[boneCount - 2] * 0.45f;
+            // 6. Exact Penetration Depth along anatomical canal arc!
+            float glansExtra = glansExtraBase * ((curPolyIdx >= entryPolyIdx) ? squishRatio : 1f);
             if (curPolyIdx >= entryPolyIdx)
             {
                 res.ReachedCanal = true;
-                float boneTipInCanal = Math.Max(0f, Vec3.Dot(outJointPos[boneCount - 1] - entryPos, canalDir));
-                res.DepthMeters = boneTipInCanal + glansExtra;
+                // Arc length along internal canal from entryPolyIdx to outJointPos[boneCount-1]
+                float insideArc = 0f;
+                for (int k = entryPolyIdx; k < curPolyIdx; k++)
+                    insideArc += Vec3.Distance(polylineScratch[k], polylineScratch[k + 1]);
+                insideArc += Vec3.Distance(polylineScratch[curPolyIdx], outJointPos[boneCount - 1]);
+                res.DepthMeters = insideArc + glansExtra;
             }
             else
             {
-                // Check if glans tip past last bone already crosses into the orifice
                 Vec3 glansTip = outJointPos[boneCount - 1] + prevDir * glansExtra;
                 float dGlansToEntry = Vec3.Distance(outJointPos[boneCount - 1], entryPos);
                 if (dGlansToEntry < glansExtra * 1.15f)

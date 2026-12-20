@@ -64,7 +64,7 @@ namespace BetterPenetrationPro
     /// KKS BetterPenetration Pro v6.6.0
     /// Clean 3-Tier Studio Architecture: [① 基础交互 (裸装干净)] · [② 扩展玩法 (避孕套/飞机杯/外挂C1曲线)] · [③ 预设工坊 (自定义+A/B对比)]
     /// </summary>
-    [BepInPlugin("org.claude.kks.bp.pro", "真实交互物理引擎 · BetterPenetration Pro", "6.7.0")]
+    [BepInPlugin("org.claude.kks.bp.pro", "真实交互物理引擎 · BetterPenetration Pro", "6.7.1")]
     [BepInDependency("animal42069.KKSbetterpenetration", BepInDependency.DependencyFlags.SoftDependency)]
     [BepInDependency("marco.kkapi", BepInDependency.DependencyFlags.SoftDependency)]
     public class BetterPenetrationProPlugin : BaseUnityPlugin
@@ -690,7 +690,7 @@ namespace BetterPenetrationPro
             GUILayout.BeginHorizontal();
             GUILayout.Label("◆ BetterPenetration Pro", ModernUiStyle.HeaderTitle);
             GUILayout.FlexibleSpace();
-            GUILayout.Label("v6.7", ModernUiStyle.LabelSub, GUILayout.Width(30f));
+            GUILayout.Label("v6.7.1", ModernUiStyle.LabelSub, GUILayout.Width(38f));
             if (GUILayout.Button("收起", ModernUiStyle.BtnDefault, GUILayout.Width(48f), GUILayout.Height(24f))) _showPanel = false;
             GUILayout.EndHorizontal();
 
@@ -1135,8 +1135,8 @@ namespace BetterPenetrationPro
                 if (ToyEngine.EnableInternalSquish)
                 {
                     ToyEngine.PropMaxDepthRatio = ModernUiStyle.DrawModernSlider(
-                        "最大体内安全深度上限", "基于受方真实骨盆到肋下骨架自动换算，85% 兼顾深插与零穿模。",
-                        ToyEngine.PropMaxDepthRatio, 0.45f, 1.00f, $"{Mathf.RoundToInt(ToyEngine.PropMaxDepthRatio * 100)}%", 0.85f);
+                        "最大体内安全深度上限", "基于骨盆→腰腹中心（waist02→腰中点）自动换算，默认 78%（约12.5cm）杜绝穿出细腰。",
+                        ToyEngine.PropMaxDepthRatio, 0.40f, 1.00f, $"{Mathf.RoundToInt(ToyEngine.PropMaxDepthRatio * 100)}%", 0.78f);
                 }
                 ToyEngine.PropBendSmoothness = ModernUiStyle.DrawModernSlider(
                     "弯曲弧度柔和度", "0% 偏直插，65% 自然生理弧度，100% 大弧度绕弯。",

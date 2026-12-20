@@ -437,7 +437,7 @@ namespace BetterPenetrationPro
         public bool AutoAimBoundProp = true;
         public bool AllowSelfTarget = false;          // Default false (auto-picks partner); enable for smooth U-loop self-penetration!
         public bool EnableInternalSquish = true;      // Prevent extra-long props from poking out of bent backs/flanks/skulls!
-        public float PropMaxDepthRatio = 0.85f;       // 0.45..1.00 of target's real spine cavity (E -> waist01 -> waist02 -> spine01)
+        public float PropMaxDepthRatio = 0.78f;       // 0.40..1.00 of true pelvis-to-mid-waist cavity (E -> waist02 -> mid(waist_f,waist_b))
         public float PropBendSmoothness = 0.65f;      // 0..1 natural C1 curve smoothness
         public float PropEntryOffsetCm = 0.0f;        // -4..+4 cm fine entry vertical offset
         public float PropSelfLoopRadiusCm = 7.5f;     // 4..16 cm teardrop U-loop radius for self-penetration
@@ -532,7 +532,7 @@ namespace BetterPenetrationPro
         private float _propPrevDepth, _propSmoothVel, _propAxialOffset;
         private ChaControl _propTargetFemale;
         private Transform _propVagRoot, _propAnaRoot, _propOralRoot;
-        private Transform _propInnerPelvis, _propWaist02, _propSpine01, _propInnerHead, _propNeck, _propSpine03;
+        private Transform _propInnerPelvis, _propWaist02, _propWaistFront, _propWaistBack, _propSpine01, _propInnerHead, _propNeck, _propSpine03;
         private Vector3 _propVagRestLocal, _propAnaRestLocal, _propOralRestLocal;
         private bool _propRestCaptured;
 
@@ -887,6 +887,8 @@ namespace BetterPenetrationPro
             _propOralRoot = FindBoneByPriority(allTr, "cf_J_MouthMove", "cf_J_MouthBase_s", "cf_J_MouthLow");
             _propInnerPelvis = FindBoneByPriority(allTr, "cf_j_waist01", "cf_j_hips");
             _propWaist02 = FindBoneByPriority(allTr, "cf_j_waist02");
+            _propWaistFront = FindBoneByPriority(allTr, "a_n_waist_f");
+            _propWaistBack = FindBoneByPriority(allTr, "a_n_waist_b");
             _propSpine01 = FindBoneByPriority(allTr, "cf_j_spine01");
             _propInnerHead = FindBoneByPriority(allTr, "cf_J_FaceBase", "cf_j_head");
             _propNeck = FindBoneByPriority(allTr, "cf_j_neck");
@@ -956,11 +958,14 @@ namespace BetterPenetrationPro
                 return;
             }
 
-            // Use cached target entry & inner canal bones (zero per-frame GC allocation!)
+            // Use cached target entry & true anatomical first-internal-waypoint (KKS verified via oo_base.unity3d:
+            // cf_j_waist02 is LOWER pelvis y=1.003m, BELOW cf_j_waist01 y=1.138m!)
             Transform targetEntry = BoundPropTargetMode == 2 ? (_propAnaRoot ?? _propVagRoot)
                                   : BoundPropTargetMode == 3 ? (_propOralRoot ?? _propVagRoot)
                                   : _propVagRoot;
-            Transform targetInner = BoundPropTargetMode == 3 ? (_propInnerHead ?? _propInnerPelvis) : _propInnerPelvis;
+            Transform targetInner = BoundPropTargetMode == 3
+                ? (_propInnerHead ?? _propInnerPelvis)
+                : (_propWaist02 ?? _propInnerPelvis);
             if (targetEntry == null || targetInner == null)
             {
                 if (_propActiveSolveLastFrame) { RestoreShaftScaleAndPosOnly(); _propActiveSolveLastFrame = false; BoundPropSquishPct = 100f; }
@@ -1002,7 +1007,12 @@ namespace BetterPenetrationPro
                         _propSegLensScratch[i] = Mathf.Max(0.002f, childWorldOff.magnitude);
                     }
 
-                    // 2) Populate live anatomical spine/throat waypoints so deep penetration follows the girl's REAL bent torso!
+                    // 2) Populate TRUE KKS monotonic anatomical waypoints (verified from oo_base.unity3d!):
+                    //    Vaginal/Anal: E (y=0.94) -> cf_j_waist02 (lower pelvis y=1.00, +6.4cm)
+                    //                  -> mid(a_n_waist_f, a_n_waist_b) (exact belly/back center y=1.10, +16cm)
+                    //                  -> cf_j_spine01 (lower ribs y=1.15, +21cm).
+                    //    Safe cavity cap is measured across pelvis + lower abdomen (E -> waist02 -> midWaist ~16cm)
+                    //    so thick props never push into the narrow twisted upper waist!
                     int wpCount = 0;
                     float cavityArcLen = 0f;
                     Vector3 prevWp = entryPos;
@@ -1010,15 +1020,35 @@ namespace BetterPenetrationPro
                     {
                         if (_propInnerHead != null) { _propCanalWaypointsScratch[wpCount++] = _propInnerHead.position; cavityArcLen += Vector3.Distance(prevWp, _propInnerHead.position); prevWp = _propInnerHead.position; }
                         if (_propNeck != null) { _propCanalWaypointsScratch[wpCount++] = _propNeck.position; cavityArcLen += Vector3.Distance(prevWp, _propNeck.position); prevWp = _propNeck.position; }
-                        if (_propSpine03 != null) { _propCanalWaypointsScratch[wpCount++] = _propSpine03.position; cavityArcLen += Vector3.Distance(prevWp, _propSpine03.position) * 0.45f; }
+                        if (_propSpine03 != null) { _propCanalWaypointsScratch[wpCount++] = _propSpine03.position; }
                     }
                     else
                     {
-                        if (_propInnerPelvis != null) { _propCanalWaypointsScratch[wpCount++] = _propInnerPelvis.position; cavityArcLen += Vector3.Distance(prevWp, _propInnerPelvis.position); prevWp = _propInnerPelvis.position; }
-                        if (_propWaist02 != null) { _propCanalWaypointsScratch[wpCount++] = _propWaist02.position; cavityArcLen += Vector3.Distance(prevWp, _propWaist02.position); prevWp = _propWaist02.position; }
-                        if (_propSpine01 != null) { _propCanalWaypointsScratch[wpCount++] = _propSpine01.position; cavityArcLen += Vector3.Distance(prevWp, _propSpine01.position); }
+                        if (_propWaist02 != null)
+                        {
+                            _propCanalWaypointsScratch[wpCount++] = _propWaist02.position;
+                            cavityArcLen += Vector3.Distance(prevWp, _propWaist02.position);
+                            prevWp = _propWaist02.position;
+                        }
+                        if (_propWaistFront != null && _propWaistBack != null)
+                        {
+                            Vector3 midWaist = (_propWaistFront.position + _propWaistBack.position) * 0.5f;
+                            _propCanalWaypointsScratch[wpCount++] = midWaist;
+                            cavityArcLen += Vector3.Distance(prevWp, midWaist);
+                            prevWp = midWaist;
+                        }
+                        else if (_propInnerPelvis != null)
+                        {
+                            _propCanalWaypointsScratch[wpCount++] = _propInnerPelvis.position;
+                            cavityArcLen += Vector3.Distance(prevWp, _propInnerPelvis.position) * 0.78f;
+                            prevWp = _propInnerPelvis.position;
+                        }
+                        if (_propSpine01 != null)
+                        {
+                            _propCanalWaypointsScratch[wpCount++] = _propSpine01.position;
+                        }
                     }
-                    float maxDepthCap = cavityArcLen > 0.05f ? Mathf.Max(0.06f, cavityArcLen * Mathf.Clamp(PropMaxDepthRatio, 0.45f, 1.0f)) : 0f;
+                    float maxDepthCap = cavityArcLen > 0.04f ? Mathf.Max(0.055f, cavityArcLen * Mathf.Clamp(PropMaxDepthRatio, 0.40f, 1.0f)) : 0.125f;
 
                     // 3) Stateless rest crotch forward & up (depends ONLY on parent transform + initial rest rot, zero drift!)
                     Vector3 baseFwd = (baseRestWorld * (Vector3)_propShaftRestLocalDir[0]).normalized;
@@ -1143,7 +1173,7 @@ namespace BetterPenetrationPro
             _propRestCaptured = false;
             _propTargetFemale = null;
             _propVagRoot = _propAnaRoot = _propOralRoot = null;
-            _propInnerPelvis = _propWaist02 = _propSpine01 = _propInnerHead = _propNeck = _propSpine03 = null;
+            _propInnerPelvis = _propWaist02 = _propWaistFront = _propWaistBack = _propSpine01 = _propInnerHead = _propNeck = _propSpine03 = null;
         }
 
         public void UnbindProp()

@@ -432,23 +432,30 @@ namespace BetterPenetrationPro
             int maxPolyIdx = entryPolyIdx + CanalSteps;
             float safeCanalLimit = p.MaxInternalDepth;
 
-            // Filter out near-coincident waypoints (< 5mm) to prevent degenerate tangents
+            // Filter out near-coincident (< 5mm) AND backward-reversing waypoints (structural anti-zigzag guard!)
             Vec3 clean0 = default, clean1 = default, clean2 = default, clean3 = default;
             int wpCount = 0;
             if (p.CanalWaypoints != null && p.CanalWaypointCount > 0)
             {
                 int rawN = Math.Min(4, p.CanalWaypointCount);
                 Vec3 prevK = entryPos;
+                Vec3 prevStep = canalDir;
                 for (int w = 0; w < rawN; w++)
                 {
                     Vec3 kw = p.CanalWaypoints[w];
-                    if (Vec3.Distance(prevK, kw) < 0.005f) continue;
+                    Vec3 step = kw - prevK;
+                    float stepLen = step.Magnitude;
+                    if (stepLen < 0.005f) continue;
+                    Vec3 stepDir = step / stepLen;
+                    // Reject any waypoint that reverses > 110 deg against previous canal progress (prevents zig-zag loops!)
+                    if (wpCount > 0 && Vec3.Dot(stepDir, prevStep) < -0.35f) continue;
                     if (wpCount == 0) clean0 = kw;
                     else if (wpCount == 1) clean1 = kw;
                     else if (wpCount == 2) clean2 = kw;
                     else clean3 = kw;
                     wpCount++;
                     prevK = kw;
+                    prevStep = stepDir;
                 }
             }
 
